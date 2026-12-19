@@ -169,8 +169,10 @@
             <StackPanel Grid.Row="0" Margin="14,12,12,8">
                 <DockPanel>
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <ToggleButton x:Name="KeepOpen" Style="{StaticResource HeaderPinPill}" Content="钉住"
-                                      Padding="8,4" Click="KeepOpenClick" Margin="0,0,4,0" ToolTip="钉住面板，防止自动收起"/>
+                        <ToggleButton x:Name="KeepOpen" Style="{StaticResource HeaderPinPill}" Content="&#xE718;"
+                                      FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
+                                      Width="28" Height="26" Padding="0" Click="KeepOpenClick" Margin="0,0,4,0"
+                                      ToolTip="钉住面板，防止自动收起"/>
                         <Button x:Name="HeaderFolderButton" Style="{StaticResource HeaderPill}" Content="目录"
                                 Padding="8,4" Click="FolderClick" Margin="0,0,4,0" ToolTip="打开 LocalSend 接收文件夹"/>
                         <Button Style="{StaticResource HeaderPill}" Content="设置"
