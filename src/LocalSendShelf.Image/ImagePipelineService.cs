@@ -11,9 +11,19 @@ namespace LocalSendShelf.Image;
 public sealed class ImagePipelineService : IImagePipelineService
 {
     private const int ThumbnailQuality = 82;
-    private const long MaxDecodePixels = 100_000_000L; // 100 MP guard (easily allows 48MP iPhone photos, blocks image bombs)
+    private const uint MaxDecodeEdge = 25_000;
+    private const uint MaxDecodePixels = 100_000_000;
     private static readonly SemaphoreSlim DecodeSlots = new(Math.Min(4, Math.Max(2, Environment.ProcessorCount / 2)));
     private readonly string _cacheRootDirectory;
+
+    static ImagePipelineService()
+    {
+        // These limits are process-wide. Preserve any stricter host settings.
+        ResourceLimits.Width = Math.Min(ResourceLimits.Width, MaxDecodeEdge);
+        ResourceLimits.Height = Math.Min(ResourceLimits.Height, MaxDecodeEdge);
+        ResourceLimits.Area = Math.Min(ResourceLimits.Area, MaxDecodePixels);
+        ResourceLimits.Memory = Math.Min(ResourceLimits.Memory, 1u << 30); // 1 GiB of pixel cache
+    }
 
     public ImagePipelineService()
         : this(AppConstants.GetDefaultCacheDirectory())
@@ -141,20 +151,20 @@ public sealed class ImagePipelineService : IImagePipelineService
             ct.ThrowIfCancellationRequested();
             using var input = source.OpenRead();
             var settings = new MagickReadSettings { FrameCount = 1 };
-            MagickImageInfo? original = null;
+            MagickImageInfo original;
             try
             {
-                original = new MagickImageInfo(input);
-                input.Position = 0;
-                long pixelCount = (long)original.Width * original.Height;
-                if (pixelCount > MaxDecodePixels)
-                    throw new InvalidDataException($"Image exceeds maximum safe pixel budget ({original.Width}x{original.Height}).");
+                original = new MagickImageInfo(input, settings);
             }
-            catch (MagickException)
+            catch (MagickException ex)
             {
-                input.Position = 0;
-                original = null;
+                throw new InvalidDataException("Cannot read image dimensions from the header.", ex);
             }
+
+            // Area only controls cache placement. Enforce the pixel budget before JPEG downsampling.
+            ValidateDimensions(original.Width, original.Height);
+            ct.ThrowIfCancellationRequested();
+            input.Position = 0;
             if (size is int edge && source.Extension.ToLowerInvariant() is ".jpg" or ".jpeg")
             {
                 settings.Defines = new JpegReadDefines { Size = new MagickGeometry((uint)edge, (uint)edge) };
@@ -162,8 +172,9 @@ public sealed class ImagePipelineService : IImagePipelineService
 
             using var image = new MagickImage(input, settings);
             ct.ThrowIfCancellationRequested();
-            int width = checked((int)(original?.Width ?? image.Width));
-            int height = checked((int)(original?.Height ?? image.Height));
+            ValidateDimensions(image.Width, image.Height);
+            int width = (int)original.Width;
+            int height = (int)original.Height;
             if (image.Orientation is OrientationType.LeftTop or OrientationType.RightTop
                 or OrientationType.RightBottom or OrientationType.LeftBottom)
                 (width, height) = (height, width);
@@ -177,6 +188,13 @@ public sealed class ImagePipelineService : IImagePipelineService
         {
             DecodeSlots.Release();
         }
+    }
+
+    private static void ValidateDimensions(uint width, uint height)
+    {
+        if (width == 0 || height == 0 || width > MaxDecodeEdge || height > MaxDecodeEdge ||
+            (long)width * height > MaxDecodePixels)
+            throw new InvalidDataException($"Image dimensions outside decode limits ({width}x{height}).");
     }
 
     private static void NormalizeColor(MagickImage image)
