@@ -11,7 +11,8 @@ internal sealed record PersistedShelfEntry(
     string OriginalPath,
     long FileSizeBytes,
     DateTimeOffset ArrivedAt,
-    bool IsPinned);
+    bool IsPinned,
+    bool DismissedFromShelf = false);
 
 // 2-column virtualized row for a compact, balanced bottom-right shelf.
 internal sealed record PhotoRow(PhotoViewModel Col0, PhotoViewModel? Col1);
@@ -159,15 +160,35 @@ internal sealed class ShelfSession
         }
     }
 
-    public IReadOnlyList<PersistedShelfEntry> ExportSnapshot() =>
-        _tracked.Values
+    public IReadOnlyList<PersistedShelfEntry> ExportSnapshot(IEnumerable<ShelfItem>? hiddenRecycleItems = null)
+    {
+        var list = _tracked.Values
             .OrderBy(p => p.Item.ArrivedAt)
             .Select(p => new PersistedShelfEntry(
                 p.Item.OriginalPath,
                 p.Item.FileSizeBytes,
                 p.Item.ArrivedAt,
-                p.Item.IsPinned))
-            .ToArray();
+                p.Item.IsPinned,
+                DismissedFromShelf: false))
+            .ToList();
+
+        if (hiddenRecycleItems != null)
+        {
+            foreach (var item in hiddenRecycleItems)
+            {
+                if (!_tracked.ContainsKey(item.OriginalPath))
+                {
+                    list.Add(new PersistedShelfEntry(
+                        item.OriginalPath,
+                        item.FileSizeBytes,
+                        item.ArrivedAt,
+                        item.IsPinned,
+                        DismissedFromShelf: true));
+                }
+            }
+        }
+        return list;
+    }
 
     public List<PhotoViewModel> Restore(IEnumerable<PersistedShelfEntry> entries, int windowSeconds)
     {

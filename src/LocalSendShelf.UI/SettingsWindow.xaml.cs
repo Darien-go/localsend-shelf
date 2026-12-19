@@ -14,6 +14,7 @@ public partial class SettingsWindow : Window
     private readonly Func<LocalSendDirectoryProbeResult> _detect;
     private readonly Action<AppSettings, string> _save;
     private string? _path;
+    private string? _authorizedDirectory;
     private bool _automatic;
     private bool _confirmed;
 
@@ -39,7 +40,14 @@ public partial class SettingsWindow : Window
         var dismissOptions = DismissDurations.Children.OfType<RadioButton>();
         (dismissOptions.FirstOrDefault(r => (string)r.Tag == settings.AutoDismissAfterMinutes.ToString())
             ?? dismissOptions.ElementAt(2)).IsChecked = true;
-        _confirmed = settings.EnableAutoRecycleOriginals && settings.AutoRecycleConfirmedByUser;
+        _confirmed = settings.EnableAutoRecycleOriginals
+            && settings.AutoRecycleConfirmedByUser
+            && !string.IsNullOrWhiteSpace(settings.AutoRecycleAuthorizedDirectory)
+            && string.Equals(
+                NormalizeDir(settings.AutoRecycleAuthorizedDirectory),
+                NormalizeDir(_path),
+                StringComparison.OrdinalIgnoreCase);
+        _authorizedDirectory = _confirmed ? NormalizeDir(settings.AutoRecycleAuthorizedDirectory) : null;
         RecycleSwitch.IsChecked = _confirmed;
         var options = Durations.Children.OfType<RadioButton>();
         (options.FirstOrDefault(r => (string)r.Tag == settings.AutoRecycleAfterHours.ToString())
@@ -64,6 +72,7 @@ public partial class SettingsWindow : Window
         if (dialog.ShowDialog(this) != true) return;
         _automatic = false;
         _path = dialog.FolderName;
+        ResetRecycleAuthorizationIfDirectoryChanged();
         ShowDirectory(_detect());
     }
 
@@ -74,8 +83,26 @@ public partial class SettingsWindow : Window
         {
             _automatic = true;
             _path = probe.DetectedPath;
+            ResetRecycleAuthorizationIfDirectoryChanged();
         }
         ShowDirectory(probe);
+    }
+
+    private void ResetRecycleAuthorizationIfDirectoryChanged()
+    {
+        if (_confirmed && !string.Equals(NormalizeDir(_path), _authorizedDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            _confirmed = false;
+            _authorizedDirectory = null;
+            RecycleSwitch.IsChecked = false;
+        }
+    }
+
+    private static string? NormalizeDir(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try { return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+        catch { return path; }
     }
 
     private void RecycleClick(object sender, RoutedEventArgs e)
@@ -91,6 +118,7 @@ public partial class SettingsWindow : Window
     private void FinishConfirmation(bool accepted)
     {
         _confirmed = accepted;
+        _authorizedDirectory = accepted ? NormalizeDir(_path) : null;
         RecycleSwitch.IsChecked = accepted;
         Confirmation.Visibility = Visibility.Collapsed;
         Form.IsEnabled = true;
@@ -118,6 +146,7 @@ public partial class SettingsWindow : Window
         }
 
         bool enabled = _confirmed && RecycleSwitch.IsChecked == true;
+        string? authorizedDir = enabled ? NormalizeDir(_path) : null;
         var dismissDuration = DismissDurations.Children.OfType<RadioButton>().First(r => r.IsChecked == true);
         var duration = Durations.Children.OfType<RadioButton>().First(r => r.IsChecked == true);
         var settings = _initial with
@@ -131,6 +160,7 @@ public partial class SettingsWindow : Window
             AutoDismissAfterMinutes = int.Parse((string)dismissDuration.Tag),
             EnableAutoRecycleOriginals = enabled,
             AutoRecycleConfirmedByUser = enabled,
+            AutoRecycleAuthorizedDirectory = authorizedDir,
             AutoRecycleAfterHours = int.Parse((string)duration.Tag)
         };
         try

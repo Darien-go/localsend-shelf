@@ -128,8 +128,17 @@ public partial class ShelfWindow : Window
     {
         if (_handle == 0 || !GetCursorPos(out var pt) || !GetWindowRect(_handle, out var rect))
             return false;
-        bool inside = pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
-        return !inside && pt.Y < rect.Bottom + 10;
+        bool insideWindow = pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
+        if (insideWindow) return false;
+
+        // Only exclude clicks that land directly on the Windows taskbar itself (works even with a monitor below!).
+        nint taskbar = FindWindowW("Shell_TrayWnd", null);
+        if (taskbar != 0 && GetWindowRect(taskbar, out var tbRect))
+        {
+            bool onTaskbar = pt.X >= tbRect.Left && pt.X <= tbRect.Right && pt.Y >= tbRect.Top && pt.Y <= tbRect.Bottom;
+            if (onTaskbar) return false;
+        }
+        return true;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -148,6 +157,9 @@ public partial class ShelfWindow : Window
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetWindowRect(nint hWnd, out NativeRect lpRect);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint FindWindowW(string lpClassName, string? lpWindowName);
 
     private void MenuOpening(object sender, RoutedEventArgs e) => _menuOpen = true;
     private void MenuClosing(object sender, RoutedEventArgs e)
@@ -235,15 +247,23 @@ public partial class ShelfWindow : Window
         {
             var task = _shell.PrepareDrag(photos);
             if (await Task.WhenAny(task, Task.Delay(180)) != task) Notify("正在准备兼容图片，请保持按住…");
-            var paths = await task;
-            if (!IsVisible || paths.Length == 0) return;
+            var (paths, missingCount) = await task;
+            if (!IsVisible) return;
+            if (paths.Length == 0)
+            {
+                Notify("原图已不在接收文件夹，无法拖出");
+                return;
+            }
             if (!IsMouseCaptured || Mouse.LeftButton != MouseButtonState.Pressed)
             {
                 Notify("图片已就绪，请再次拖动");
                 return;
             }
             ReleaseMouseCapture();
-            Toast.Visibility = Visibility.Collapsed;
+            if (missingCount > 0)
+                Notify($"有 {missingCount} 张原图已不在原位置，已拖出其余 {paths.Length} 张");
+            else
+                Toast.Visibility = Visibility.Collapsed;
             _shell.StartDrag(paths);
         }
         catch (OperationCanceledException) { }

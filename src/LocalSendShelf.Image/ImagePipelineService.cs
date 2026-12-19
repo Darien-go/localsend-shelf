@@ -11,6 +11,7 @@ namespace LocalSendShelf.Image;
 public sealed class ImagePipelineService : IImagePipelineService
 {
     private const int ThumbnailQuality = 82;
+    private const long MaxDecodePixels = 100_000_000L; // 100 MP guard (easily allows 48MP iPhone photos, blocks image bombs)
     private static readonly SemaphoreSlim DecodeSlots = new(Math.Min(4, Math.Max(2, Environment.ProcessorCount / 2)));
     private readonly string _cacheRootDirectory;
 
@@ -141,10 +142,21 @@ public sealed class ImagePipelineService : IImagePipelineService
             using var input = source.OpenRead();
             var settings = new MagickReadSettings { FrameCount = 1 };
             MagickImageInfo? original = null;
-            if (size is int edge && source.Extension.ToLowerInvariant() is ".jpg" or ".jpeg")
+            try
             {
                 original = new MagickImageInfo(input);
                 input.Position = 0;
+                long pixelCount = (long)original.Width * original.Height;
+                if (pixelCount > MaxDecodePixels)
+                    throw new InvalidDataException($"Image exceeds maximum safe pixel budget ({original.Width}x{original.Height}).");
+            }
+            catch (MagickException)
+            {
+                input.Position = 0;
+                original = null;
+            }
+            if (size is int edge && source.Extension.ToLowerInvariant() is ".jpg" or ".jpeg")
+            {
                 settings.Defines = new JpegReadDefines { Size = new MagickGeometry((uint)edge, (uint)edge) };
             }
 

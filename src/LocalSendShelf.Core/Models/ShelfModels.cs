@@ -57,6 +57,7 @@ public sealed record AppSettings
     // B-tier original file auto-recycle policy (OFF by default, requires explicit user confirmation)
     public bool EnableAutoRecycleOriginals { get; init; } = false;
     public bool AutoRecycleConfirmedByUser { get; init; } = false;
+    public string? AutoRecycleAuthorizedDirectory { get; init; }
     public int AutoRecycleAfterHours { get; init; } = 24;
 }
 

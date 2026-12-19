@@ -56,6 +56,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private readonly Channel<Action> _updates = Channel.CreateBounded<Action>(64);
     private readonly int _parallelism = Math.Min(4, Math.Max(2, Environment.ProcessorCount / 2));
     private readonly SemaphoreSlim _conversions = new(2);
+    private readonly Dictionary<string, ShelfItem> _hiddenRecycleItems = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _sessionFilePath = AppConstants.GetDefaultSessionFilePath();
     private readonly object _sessionWriteLock = new();
     private long _sessionVersion;
@@ -112,21 +113,66 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private List<PhotoViewModel> RestorePersistedSession()
     {
         var saved = ShelfSession.LoadSnapshotFile(_sessionFilePath);
-        if (saved.Count == 0) return [];
+        if (saved.Count == 0 || string.IsNullOrWhiteSpace(_directory)) return [];
+
+        string activeDir = NormalizeDir(_directory);
         var now = DateTimeOffset.UtcNow;
         var maxAge = TimeSpan.FromMinutes(Math.Max(1, _settings.AutoDismissAfterMinutes));
-        var valid = saved.Where(e =>
-            AppConstants.IsSupportedImageFile(e.OriginalPath) &&
-            File.Exists(e.OriginalPath) &&
-            (!_settings.EnableAutoDismissFromShelf || e.IsPinned || (now - e.ArrivedAt) < maxAge)).ToList();
-        var restored = valid.Count > 0 ? _session.Restore(valid, _settings.BatchWindowSeconds) : [];
-        if (valid.Count != saved.Count) PersistSessionSnapshot();
+        bool recycleActive = IsAutoRecycleActive(_settings);
+
+        var visibleEntries = new List<PersistedShelfEntry>();
+        _hiddenRecycleItems.Clear();
+
+        foreach (var entry in saved)
+        {
+            if (!AppConstants.IsSupportedImageFile(entry.OriginalPath) || !File.Exists(entry.OriginalPath))
+                continue;
+            string? parent = Path.GetDirectoryName(entry.OriginalPath);
+            if (parent == null || !string.Equals(NormalizeDir(parent), activeDir, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            bool expiredForView = _settings.EnableAutoDismissFromShelf && !entry.IsPinned && (now - entry.ArrivedAt) >= maxAge;
+            if (!entry.DismissedFromShelf && !expiredForView)
+            {
+                visibleEntries.Add(entry);
+            }
+            else if (recycleActive && !entry.IsPinned)
+            {
+                _hiddenRecycleItems[entry.OriginalPath] = CreateHiddenShelfItem(entry);
+            }
+        }
+
+        var restored = visibleEntries.Count > 0 ? _session.Restore(visibleEntries, _settings.BatchWindowSeconds) : [];
+        if (visibleEntries.Count + _hiddenRecycleItems.Count != saved.Count)
+            PersistSessionSnapshot();
         return restored;
     }
 
+    private static ShelfItem CreateHiddenShelfItem(PersistedShelfEntry entry) => new()
+    {
+        Id = Guid.NewGuid().ToString("N"),
+        BatchId = "hidden",
+        OriginalPath = entry.OriginalPath,
+        FileName = Path.GetFileName(entry.OriginalPath),
+        Extension = Path.GetExtension(entry.OriginalPath).ToLowerInvariant(),
+        FileSizeBytes = entry.FileSizeBytes,
+        ArrivedAt = entry.ArrivedAt,
+        IsPinned = entry.IsPinned
+    };
+
+    private static string NormalizeDir(string path)
+        => Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+    private bool IsAutoRecycleActive(AppSettings settings)
+        => settings.EnableAutoRecycleOriginals
+        && settings.AutoRecycleConfirmedByUser
+        && !string.IsNullOrWhiteSpace(settings.AutoRecycleAuthorizedDirectory)
+        && !string.IsNullOrWhiteSpace(_directory)
+        && string.Equals(NormalizeDir(settings.AutoRecycleAuthorizedDirectory), NormalizeDir(_directory), StringComparison.OrdinalIgnoreCase);
+
     private void PersistSessionSnapshot()
     {
-        var snapshot = _session.ExportSnapshot();
+        var snapshot = _session.ExportSnapshot(_hiddenRecycleItems.Values);
         long version = Interlocked.Increment(ref _sessionVersion);
         _ = Task.Run(() =>
         {
@@ -139,6 +185,24 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         });
     }
 
+    private void FlushSessionSnapshotSynchronously()
+    {
+        try
+        {
+            var snapshot = _session.ExportSnapshot(_hiddenRecycleItems.Values);
+            lock (_sessionWriteLock)
+            {
+                long version = Interlocked.Increment(ref _sessionVersion);
+                ShelfSession.SaveSnapshotFile(_sessionFilePath, snapshot);
+                _writtenSessionVersion = version;
+            }
+        }
+        catch
+        {
+            // Never block shutdown on best-effort session persistence.
+        }
+    }
+
     private int DismissExpiredFromShelfUi()
     {
         if (!_settings.EnableAutoDismissFromShelf || _settings.AutoDismissAfterMinutes <= 0)
@@ -147,6 +211,15 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             TimeSpan.FromMinutes(_settings.AutoDismissAfterMinutes),
             DateTimeOffset.UtcNow);
         if (expired.Count == 0) return 0;
+
+        bool keepForRecycle = IsAutoRecycleActive(_settings);
+        if (keepForRecycle)
+        {
+            foreach (var photo in expired)
+                if (!photo.Item.IsPinned)
+                    _hiddenRecycleItems[photo.Item.OriginalPath] = photo.Item;
+        }
+
         _session.Remove(expired);
         Refresh();
         PersistSessionSnapshot();
@@ -171,9 +244,14 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
     private void Refresh()
     {
-        string policy = _settings.EnableAutoDismissFromShelf
-            ? $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}后仅移出显示 · 原图保留"
-            : "原图安全保留";
+        bool recycleActive = IsAutoRecycleActive(_settings);
+        string policy = (_settings.EnableAutoDismissFromShelf, recycleActive) switch
+        {
+            (true, true) => $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}移出 · {_settings.AutoRecycleAfterHours}小时回收",
+            (true, false) => $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}后仅移出显示 · 原图保留",
+            (false, true) => $"原图将在{_settings.AutoRecycleAfterHours}小时后移入回收站",
+            (false, false) => "原图安全保留"
+        };
         _shelf?.Refresh(_session.Count, _directory, Math.Clamp(_settings.AutoHideSeconds, 3, 60), policy);
         _trayService.UpdateStatusTooltip(_directory == null ? "LocalSend Shelf · 未监听目录"
             : $"LocalSend Shelf · {_session.Count} 张照片");
@@ -371,11 +449,26 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             finally { _conversions.Release(); }
         });
 
-    internal async Task<string[]> PrepareDrag(PhotoViewModel[] photos)
+    internal async Task<(string[] Paths, int MissingCount)> PrepareDrag(PhotoViewModel[] photos)
     {
         var token = _lifetime.Token;
-        var paths = await Task.Run(() => Task.WhenAll(photos.Select(p => Compatible(p, token))), token);
-        return photos.All(_session.Contains) ? paths : [];
+        var results = await Task.Run(() => Task.WhenAll(photos.Select(async p =>
+        {
+            try
+            {
+                string path = await Compatible(p, token);
+                return File.Exists(path) ? path : null;
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                Trace.TraceWarning("准备拖拽图片失败：{0}", ex.Message);
+                return null;
+            }
+        })), token);
+
+        if (!photos.All(_session.Contains)) return ([], 0);
+        string[] ready = results.Where(p => !string.IsNullOrEmpty(p)).Cast<string>().ToArray();
+        return (ready, photos.Length - ready.Length);
     }
 
     internal void StartDrag(string[] paths) => _dragDropService.StartFileDrag(paths);
@@ -432,6 +525,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             catch (Exception ex) when (!token.IsCancellationRequested)
             { Trace.TraceWarning("回收失败：{0}", ex.Message); }
         }
+        foreach (var photo in removed)
+            _hiddenRecycleItems.Remove(photo.Item.OriginalPath);
         _session.Remove(removed);
         PersistSessionSnapshot();
         Refresh();
@@ -475,20 +570,26 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             using var sweep = CancellationTokenSource.CreateLinkedTokenSource(token);
             try
             {
-                var snapshot = await _dispatcher.InvokeAsync(() =>
+                var (visibleSnapshot, hiddenSnapshot) = await _dispatcher.InvokeAsync(() =>
                 {
                     _sweep = sweep;
                     settings = _settings;
-                    return _session.Tracked.Where(p => !p.Item.IsPinned).ToArray();
+                    var vis = _session.Tracked.Where(p => !p.Item.IsPinned).ToArray();
+                    var hid = _hiddenRecycleItems.Values.Where(i => !i.IsPinned).ToArray();
+                    return (vis, hid);
                 }, DispatcherPriority.Background, token);
-                if (!settings.EnableAutoRecycleOriginals || !settings.AutoRecycleConfirmedByUser) continue;
-                var items = snapshot.Select(p => p.Item).ToArray();
+                if (!IsAutoRecycleActive(settings)) continue;
+                var items = visibleSnapshot.Select(p => p.Item).Concat(hiddenSnapshot).ToArray();
+                if (items.Length == 0) continue;
                 if (await _fileSafetyService.RunAutoRecycleSweepAsync(items, settings, sweep.Token) > 0)
                 {
-                    var missing = snapshot.Where(p => !File.Exists(p.Item.OriginalPath)).ToArray();
+                    var missingVisible = visibleSnapshot.Where(p => !File.Exists(p.Item.OriginalPath)).ToArray();
+                    var missingHidden = hiddenSnapshot.Where(i => !File.Exists(i.OriginalPath)).Select(i => i.OriginalPath).ToArray();
                     await _dispatcher.InvokeAsync(() =>
                     {
-                        _session.Remove(missing);
+                        _session.Remove(missingVisible);
+                        foreach (var path in missingHidden)
+                            _hiddenRecycleItems.Remove(path);
                         PersistSessionSnapshot();
                         Refresh();
                     }, DispatcherPriority.Background, token);
@@ -507,6 +608,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     {
         if (_disposed) return;
         _disposed = true;
+        FlushSessionSnapshotSynchronously();
         _lifetime.Cancel();
         _fileWatcher.ImageArrived -= OnArrived;
         _trayService.PrimaryClick -= Toggle;

@@ -10,7 +10,15 @@
     <AssemblyName>LocalSendShelf</AssemblyName>
     <RootNamespace>LocalSendShelfHost</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\LocalSendShelf.ico</ApplicationIcon>
+    <Version>0.2.0</Version>
+    <Product>LocalSend Shelf</Product>
   </PropertyGroup>
+  <ItemGroup>
+    <Content Include="..\..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\licenses\Magick.NET-Notice.txt" Link="licenses\Magick.NET-Notice.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LocalSendShelf.Core\LocalSendShelf.Core.csproj" />
     <ProjectReference Include="..\LocalSendShelf.Image\LocalSendShelf.Image.csproj" />

@@ -18,7 +18,7 @@ public sealed class FileSafetyService : IFileSafetyService
     private const uint FofAllowUndo = 0x00000040;
     private const uint FofNoErrorUi = 0x00000400;
     private const uint FofWantNukeWarning = 0x00004000;
-    private const uint FofxEarlyFailure = 0x00001000;
+    private const uint FofxEarlyFailure = 0x00100000;
     private const uint FofxRecycleOnDelete = 0x00080000;
 
     private static readonly Guid ClsidFileOperation = new("3ad05575-8857-4850-9277-11b85bdb8e09");
@@ -123,14 +123,17 @@ public sealed class FileSafetyService : IFileSafetyService
 
         ct.ThrowIfCancellationRequested();
 
-        // Directory-bound authorization: if a watch directory is configured, only recycle inside that exact directory.
-        string? authorizedDir = null;
-        if (!string.IsNullOrWhiteSpace(settings.WatchDirectory))
-        {
-            authorizedDir = NormalizeDirectory(settings.WatchDirectory);
-            if (!Directory.Exists(authorizedDir) || HasReparsePointAncestor(new DirectoryInfo(authorizedDir)))
-                return 0;
-        }
+        // Directory-bound authorization: strictly require an explicit authorized directory
+        // so auto-detect fallback (e.g. Downloads) or switching folders can never silently recycle files.
+        string? rawAuthorized = !string.IsNullOrWhiteSpace(settings.AutoRecycleAuthorizedDirectory)
+            ? settings.AutoRecycleAuthorizedDirectory
+            : settings.WatchDirectory;
+        if (string.IsNullOrWhiteSpace(rawAuthorized))
+            return 0;
+
+        string authorizedDir = NormalizeDirectory(rawAuthorized);
+        if (!Directory.Exists(authorizedDir) || HasReparsePointAncestor(new DirectoryInfo(authorizedDir)))
+            return 0;
 
         var now = DateTimeOffset.UtcNow;
         int count = 0;
@@ -146,12 +149,9 @@ public sealed class FileSafetyService : IFileSafetyService
             try { fullPath = Path.GetFullPath(latest.OriginalPath); }
             catch { continue; }
 
-            if (authorizedDir != null)
-            {
-                string? parent = Path.GetDirectoryName(fullPath);
-                if (parent == null || !string.Equals(NormalizeDirectory(parent), authorizedDir, StringComparison.OrdinalIgnoreCase))
-                    continue;
-            }
+            string? parent = Path.GetDirectoryName(fullPath);
+            if (parent == null || !string.Equals(NormalizeDirectory(parent), authorizedDir, StringComparison.OrdinalIgnoreCase))
+                continue;
 
             // Re-verify file identity before recycling so a same-name replacement or edited file is never touched.
             var info = new FileInfo(fullPath);
@@ -240,11 +240,11 @@ public sealed class FileSafetyService : IFileSafetyService
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IShellItem
     {
-        int BindToHandler(nint pbc, ref Guid bhid, ref Guid riid, out nint ppv);
-        int GetParent(out IShellItem ppsi);
-        int GetDisplayName(uint sigdnName, out nint ppszName);
-        int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
-        int Compare(IShellItem psi, uint hint, out int piOrder);
+        [PreserveSig] int BindToHandler(nint pbc, ref Guid bhid, ref Guid riid, out nint ppv);
+        [PreserveSig] int GetParent(out IShellItem ppsi);
+        [PreserveSig] int GetDisplayName(uint sigdnName, out nint ppszName);
+        [PreserveSig] int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+        [PreserveSig] int Compare(IShellItem psi, uint hint, out int piOrder);
     }
 
     [ComImport]
@@ -252,25 +252,25 @@ public sealed class FileSafetyService : IFileSafetyService
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IFileOperation
     {
-        int Advise(nint pfops, out uint pdwCookie);
-        int Unadvise(uint dwCookie);
-        int SetOperationFlags(uint dwOperationFlags);
-        int SetProgressMessage([MarshalAs(UnmanagedType.LPWStr)] string pszMessage);
-        int SetProgressDialog(nint popd);
-        int SetProperties(nint pproparray);
-        int SetOwnerWindow(nint hwndOwner);
-        int ApplyPropertiesToItem(IShellItem psiItem);
-        int ApplyPropertiesToItems([MarshalAs(UnmanagedType.IUnknown)] object punkItems);
-        int RenameItem(IShellItem psiItem, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName, nint pfopsItem);
-        int RenameItems([MarshalAs(UnmanagedType.IUnknown)] object pUnkItems, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName);
-        int MoveItem(IShellItem psiItem, IShellItem psiDestinationFolder, [MarshalAs(UnmanagedType.LPWStr)] string? pszNewName, nint pfopsItem);
-        int MoveItems([MarshalAs(UnmanagedType.IUnknown)] object punkItems, IShellItem psiDestinationFolder);
-        int CopyItem(IShellItem psiItem, IShellItem psiDestinationFolder, [MarshalAs(UnmanagedType.LPWStr)] string? pszNewName, nint pfopsItem);
-        int CopyItems([MarshalAs(UnmanagedType.IUnknown)] object punkItems, IShellItem psiDestinationFolder);
-        int DeleteItem(IShellItem psiItem, nint pfopsItem);
-        int DeleteItems([MarshalAs(UnmanagedType.IUnknown)] object punkItems);
-        int NewItem(IShellItem psiDestinationFolder, uint dwFileAttributes, [MarshalAs(UnmanagedType.LPWStr)] string pszName, [MarshalAs(UnmanagedType.LPWStr)] string? pszTemplateName, nint pfopsItem);
-        int PerformOperations();
-        int GetAnyOperationsAborted([MarshalAs(UnmanagedType.Bool)] out bool pfAnyOperationsAborted);
+        [PreserveSig] int Advise(nint pfops, out uint pdwCookie);
+        [PreserveSig] int Unadvise(uint dwCookie);
+        [PreserveSig] int SetOperationFlags(uint dwOperationFlags);
+        [PreserveSig] int SetProgressMessage([MarshalAs(UnmanagedType.LPWStr)] string pszMessage);
+        [PreserveSig] int SetProgressDialog(nint popd);
+        [PreserveSig] int SetProperties(nint pproparray);
+        [PreserveSig] int SetOwnerWindow(nint hwndOwner);
+        [PreserveSig] int ApplyPropertiesToItem(IShellItem psiItem);
+        [PreserveSig] int ApplyPropertiesToItems([MarshalAs(UnmanagedType.IUnknown)] object punkItems);
+        [PreserveSig] int RenameItem(IShellItem psiItem, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName, nint pfopsItem);
+        [PreserveSig] int RenameItems([MarshalAs(UnmanagedType.IUnknown)] object pUnkItems, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName);
+        [PreserveSig] int MoveItem(IShellItem psiItem, IShellItem psiDestinationFolder, [MarshalAs(UnmanagedType.LPWStr)] string? pszNewName, nint pfopsItem);
+        [PreserveSig] int MoveItems([MarshalAs(UnmanagedType.IUnknown)] object punkItems, IShellItem psiDestinationFolder);
+        [PreserveSig] int CopyItem(IShellItem psiItem, IShellItem psiDestinationFolder, [MarshalAs(UnmanagedType.LPWStr)] string? pszNewName, nint pfopsItem);
+        [PreserveSig] int CopyItems([MarshalAs(UnmanagedType.IUnknown)] object punkItems, IShellItem psiDestinationFolder);
+        [PreserveSig] int DeleteItem(IShellItem psiItem, nint pfopsItem);
+        [PreserveSig] int DeleteItems([MarshalAs(UnmanagedType.IUnknown)] object punkItems);
+        [PreserveSig] int NewItem(IShellItem psiDestinationFolder, uint dwFileAttributes, [MarshalAs(UnmanagedType.LPWStr)] string pszName, [MarshalAs(UnmanagedType.LPWStr)] string? pszTemplateName, nint pfopsItem);
+        [PreserveSig] int PerformOperations();
+        [PreserveSig] int GetAnyOperationsAborted([MarshalAs(UnmanagedType.Bool)] out bool pfAnyOperationsAborted);
     }
 }

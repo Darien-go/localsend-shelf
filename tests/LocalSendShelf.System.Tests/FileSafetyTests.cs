@@ -82,6 +82,13 @@ public sealed class FileSafetyTests
         Assert.True(File.Exists(sizeChanged));
         Assert.True(File.Exists(newlyModified));
         Assert.True(File.Exists(outsideFile));
+
+        // Refuse to recycle when no directory is explicitly authorized (e.g. auto-detect fallback).
+        var unbound = Authorized with { WatchDirectory = null, AutoRecycleAuthorizedDirectory = null };
+        var expiredUnbound = dir.CreateFile("unbound.jpg");
+        File.SetLastWriteTimeUtc(expiredUnbound, DateTime.UtcNow.AddHours(-48));
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([Item(expiredUnbound)], unbound));
+        Assert.True(File.Exists(expiredUnbound));
     }
 
     [Fact]
