@@ -20,6 +20,7 @@
 
 ## 项目文档
 
+- [00-collaboration-guide.md](docs/00-collaboration-guide.md) — 项目协作与通俗沟通规范（Vibe Coding 指南）
 - [01-prd.md](docs/01-prd.md) — 产品需求与 MVP 边界
 - [02-adr-tech-stack.md](docs/02-adr-tech-stack.md) — 技术选型与架构决策记录
 - [03-architecture-and-contracts.md](docs/03-architecture-and-contracts.md) — 模块边界与多 Agent 接口契约
