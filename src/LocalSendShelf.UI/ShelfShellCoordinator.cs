@@ -129,7 +129,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             {
                 visibleEntries.Add(entry);
             }
-            else if (recycleActive)
+            else if (recycleActive && HasFileIdentity(entry.FileIdentityKey, entry.FileLastWriteUtcTicks))
             {
                 _hiddenRecycleItems[entry.OriginalPath] = entry.ToItem("hidden");
             }
@@ -148,6 +148,9 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                     await _jobs.Writer.WriteAsync(photo, token);
             });
     }
+
+    private static bool HasFileIdentity(string? key, long ticks) =>
+        !string.IsNullOrWhiteSpace(key) && ticks > 0;
 
     private PersistedShelfEntry CaptureArrival(FileArrivedEventArgs file)
     {
@@ -195,7 +198,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         });
     }
 
-    private bool FlushSessionSnapshotSynchronously()
+    private bool FlushSessionSnapshotSynchronously(IReadOnlySet<string>? excludedPaths = null)
     {
         if (_directory == null || !_sessionLoadedForActiveDirectory) return false;
         // Invalidate queued writes even if the synchronous replacement fails.
@@ -203,6 +206,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         try
         {
             var snapshot = _session.ExportSnapshot(_hiddenRecycleItems.Values);
+            if (excludedPaths != null)
+                snapshot = snapshot.Where(entry => !excludedPaths.Contains(entry.OriginalPath)).ToArray();
             lock (_sessionWriteLock)
             {
                 return ShelfSession.SaveSnapshotFile(_sessionFilePath, snapshot);
@@ -228,7 +233,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         if (keepForRecycle)
         {
             foreach (var photo in expired)
-                if (!photo.Item.IsPinned && InActiveDirectory(photo.Item.OriginalPath))
+                if (!photo.Item.IsPinned && InActiveDirectory(photo.Item.OriginalPath) &&
+                    HasFileIdentity(photo.Item.FileIdentityKey, photo.Item.FileLastWriteUtcTicks))
                     _hiddenRecycleItems[photo.Item.OriginalPath] = photo.Item;
         }
 
@@ -353,11 +359,18 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             throw;
         }
         _settings = next;
-        if (previous == null)
-            RestorePersistedSession();
         if (changed || !IsAutoRecycleActive(next))
         {
             _hiddenRecycleItems.Clear();
+            if (changed)
+            {
+                _session.Clear();
+                // Repairing a missing watcher must preserve matching entries from disk.
+                if (previous == null)
+                    RestorePersistedSession();
+                else
+                    _sessionLoadedForActiveDirectory = true;
+            }
             if (!FlushSessionSnapshotSynchronously())
                 _trayService.ShowSubtleBalloonIfNeeded(AppConstants.AppName, "本地记录保存失败，请检查磁盘权限。");
         }
@@ -526,15 +539,40 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
     internal void TogglePin(PhotoViewModel photo)
     {
+        if (!_session.Contains(photo)) return;
         _sweep?.Cancel();
         photo.TogglePin();
-        PersistSessionSnapshot();
+        if (!FlushSessionSnapshotSynchronously())
+        {
+            photo.TogglePin();
+            _shelf?.Notify(photo.Item.IsPinned
+                ? "本地记录保存失败，取消钉住未生效，请重试"
+                : "本地记录保存失败，钉住未生效，请重试");
+            return;
+        }
         _shelf?.Notify(photo.Item.IsPinned ? "已钉住，定时移出和清理都会跳过这张照片" : "已取消钉住");
     }
 
     internal async Task Remove(PhotoViewModel[] photos, bool recycle)
     {
         _sweep?.Cancel();
+        if (!recycle)
+        {
+            var selected = photos.Where(_session.Contains).ToArray();
+            if (selected.Length == 0) return;
+            var paths = selected.Select(p => p.Item.OriginalPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // Commit the proposed snapshot before changing rows or revoking in-memory eligibility.
+            if (!FlushSessionSnapshotSynchronously(paths))
+            {
+                _shelf?.Notify("本地记录保存失败，移出未生效，请重试");
+                return;
+            }
+            foreach (var path in paths) _hiddenRecycleItems.Remove(path);
+            _session.Remove(selected);
+            Refresh();
+            _shelf?.Notify("已移出架子，原图保留在接收文件夹");
+            return;
+        }
         var token = _lifetime.Token;
         var removed = new List<PhotoViewModel>();
         int recycledCount = 0;
@@ -542,7 +580,6 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         foreach (var photo in photos)
         {
             if (!_session.Contains(photo)) continue;
-            if (!recycle) { removed.Add(photo); continue; }
             if (!File.Exists(photo.Item.OriginalPath))
             {
                 removed.Add(photo);
@@ -563,13 +600,9 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         foreach (var photo in removed)
             _hiddenRecycleItems.Remove(photo.Item.OriginalPath);
         _session.Remove(removed);
-        if (recycle) PersistSessionSnapshot();
+        PersistSessionSnapshot();
         string message;
-        if (!recycle)
-            message = FlushSessionSnapshotSynchronously()
-                ? "已移出架子，原图保留在接收文件夹"
-                : "已移出界面，但本地记录保存失败，请检查磁盘权限";
-        else if (removed.Count == photos.Length && alreadyGoneCount == 0)
+        if (removed.Count == photos.Length && alreadyGoneCount == 0)
             message = "已移入 Windows 回收站";
         else if (removed.Count == photos.Length && recycledCount == 0)
             message = "原图已不在原位置（可能被其他工具移走），已从架子移出";
@@ -612,7 +645,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                     _sweep = sweep;
                     settings = _settings;
                     // The safety service needs pinned entries to veto their entire path group.
-                    var vis = _session.Tracked.ToArray();
+                    var vis = _session.Tracked.Where(p => p.Item.IsPinned ||
+                        HasFileIdentity(p.Item.FileIdentityKey, p.Item.FileLastWriteUtcTicks)).ToArray();
                     var hid = _hiddenRecycleItems.Values.ToArray();
                     return (vis, hid, IsAutoRecycleActive(settings));
                 }, DispatcherPriority.Background, token);
