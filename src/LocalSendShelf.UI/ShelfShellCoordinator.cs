@@ -319,7 +319,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         var data = await Task.Run(async () =>
         {
             string path = await Compatible(photo, token);
-            var png = await _imagePipeline.RenderClipboardPngBytesAsync(photo.Item.OriginalPath, token);
+            string renderSource = File.Exists(photo.Item.OriginalPath) ? photo.Item.OriginalPath : path;
+            var png = await _imagePipeline.RenderClipboardPngBytesAsync(renderSource, token);
             return (path, png);
         }, token);
         await _clipboardService.CopyImageForWebAndSocialAsync(data.path, data.png, token);
@@ -340,22 +341,43 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         _sweep?.Cancel();
         var token = _lifetime.Token;
         var removed = new List<PhotoViewModel>();
+        int recycledCount = 0;
+        int alreadyGoneCount = 0;
         foreach (var photo in photos)
         {
             if (!_session.Contains(photo)) continue;
             if (!recycle) { removed.Add(photo); continue; }
+            if (!File.Exists(photo.Item.OriginalPath))
+            {
+                removed.Add(photo);
+                alreadyGoneCount++;
+                continue;
+            }
             try
             {
                 if (await _fileSafetyService.MoveToRecycleBinAsync(photo.Item.OriginalPath, token))
+                {
                     removed.Add(photo);
+                    recycledCount++;
+                }
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             { Trace.TraceWarning("回收失败：{0}", ex.Message); }
         }
         _session.Remove(removed);
         Refresh();
-        _shelf?.Notify(!recycle ? "已移出架子，原图保留在接收文件夹" :
-            removed.Count == photos.Length ? "已移入 Windows 回收站" : "部分图片未能移入回收站，已保留");
+        string message;
+        if (!recycle)
+            message = "已移出架子，原图保留在接收文件夹";
+        else if (removed.Count == photos.Length && alreadyGoneCount == 0)
+            message = "已移入 Windows 回收站";
+        else if (removed.Count == photos.Length && recycledCount == 0)
+            message = "原图已不在原位置（可能被其他工具移走），已从架子移出";
+        else if (removed.Count == photos.Length)
+            message = $"已将 {recycledCount} 张移入回收站，其余原图已不在原位置";
+        else
+            message = "部分原图正被占用或无法移入回收站，已保留";
+        _shelf?.Notify(message);
     }
 
     private async Task Maintenance(CancellationToken token)
