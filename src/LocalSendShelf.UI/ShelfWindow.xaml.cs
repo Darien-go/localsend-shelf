@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -62,7 +63,7 @@ public partial class ShelfWindow : Window
             offset.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14, 0,
                 TimeSpan.FromMilliseconds(165)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
-        _pressed = Mouse.LeftButton == MouseButtonState.Pressed;
+        _pressed = IsAnyMouseButtonDown();
         _idle.Start();
     }
 
@@ -99,7 +100,7 @@ public partial class ShelfWindow : Window
 
     private void CheckIdle(object? sender, EventArgs e)
     {
-        bool down = Mouse.LeftButton == MouseButtonState.Pressed || Mouse.RightButton == MouseButtonState.Pressed;
+        bool down = IsAnyMouseButtonDown();
         bool click = down && !_pressed;
         _pressed = down;
         if (IsPinned || _dragging || _menuOpen || _operations > 0 || IsMouseOver || _candidate != null)
@@ -109,10 +110,39 @@ public partial class ShelfWindow : Window
         }
 
         // A taskbar click may itself be a tray toggle. Leave that click to the tray service.
-        if ((click && Mouse.GetPosition(this).Y < Height + 12)
+        bool clickedOutsideAboveTaskbar = click && IsCursorOutsideAboveTaskbar();
+        if (clickedOutsideAboveTaskbar
             || Environment.TickCount64 - _lastActive >= _timeoutSeconds * 1000L)
             Collapse();
     }
+
+    private static bool IsAnyMouseButtonDown()
+        => (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0;
+
+    private bool IsCursorOutsideAboveTaskbar()
+    {
+        if (_handle == 0 || !GetCursorPos(out var pt) || !GetWindowRect(_handle, out var rect))
+            return false;
+        bool inside = pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
+        return !inside && pt.Y < rect.Bottom + 10;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint lpPoint);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(nint hWnd, out NativeRect lpRect);
 
     private void MenuOpening(object sender, RoutedEventArgs e) => _menuOpen = true;
     private void MenuClosing(object sender, RoutedEventArgs e)
