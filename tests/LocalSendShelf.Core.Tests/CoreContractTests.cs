@@ -33,6 +33,8 @@ public sealed class CoreContractTests
         Assert.False(defaults.EnableAutoRecycleOriginals);
         Assert.False(defaults.AutoRecycleConfirmedByUser);
         Assert.False(defaults.LaunchAtStartup);
+        Assert.True(defaults.EnableAutoDismissFromShelf);
+        Assert.Equal(360, defaults.AutoDismissAfterMinutes);
         Assert.True(defaults.AutoPopupOnArrival);
         Assert.True(defaults.SuppressPopupInFullscreen);
         Assert.True(defaults.AutoHideSeconds > 0);

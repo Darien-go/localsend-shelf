@@ -50,6 +50,10 @@ public sealed record AppSettings
     public int CacheTtlHours { get; init; } = 24;
     public bool LaunchAtStartup { get; init; } = false;
 
+    // View-only auto-dismiss from Shelf panel (NEVER deletes or moves original files)
+    public bool EnableAutoDismissFromShelf { get; init; } = true;
+    public int AutoDismissAfterMinutes { get; init; } = 360;
+
     // B-tier original file auto-recycle policy (OFF by default, requires explicit user confirmation)
     public bool EnableAutoRecycleOriginals { get; init; } = false;
     public bool AutoRecycleConfirmedByUser { get; init; } = false;

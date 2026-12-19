@@ -82,17 +82,34 @@
                     </Border>
                     <Border Style="{StaticResource Card}" Padding="16,8,16,15">
                         <StackPanel>
-                            <CheckBox x:Name="RecycleSwitch" Style="{StaticResource Switch}" Content="定时清理临时原图"
+                            <CheckBox x:Name="DismissSwitch" Style="{StaticResource Switch}" Content="定时从面板移出（仅隐藏，不删原图）"
+                                      FontWeight="SemiBold"/>
+                            <TextBlock Style="{StaticResource Detail}"
+                                       Text="到点后只从本软件面板里隐藏，不会删除或移动电脑里的原图；重启电脑后会保留未过期的照片，已钉住的照片不会被移出。"/>
+                            <StackPanel IsEnabled="{Binding IsChecked, ElementName=DismissSwitch}">
+                                <TextBlock Text="面板保留显示时长" Margin="0,10,0,7" FontSize="13"/>
+                                <UniformGrid x:Name="DismissDurations" Columns="4">
+                                    <RadioButton GroupName="DismissDuration" Style="{StaticResource Duration}" Content="30 分钟" Tag="30"/>
+                                    <RadioButton GroupName="DismissDuration" Style="{StaticResource Duration}" Content="2 小时" Tag="120"/>
+                                    <RadioButton GroupName="DismissDuration" Style="{StaticResource Duration}" Content="6 小时" Tag="360"/>
+                                    <RadioButton GroupName="DismissDuration" Style="{StaticResource Duration}" Content="24 小时" Tag="1440"/>
+                                </UniformGrid>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}" Padding="16,8,16,15">
+                        <StackPanel>
+                            <CheckBox x:Name="RecycleSwitch" Style="{StaticResource Switch}" Content="定时清理临时原图（移入回收站）"
                                       FontWeight="SemiBold" Click="RecycleClick"/>
                             <TextBlock x:Name="WarningText" Style="{StaticResource Detail}"
                                        Text="开启后将自动把超时的已接收原图移入 Windows 回收站（可随时恢复），已钉住的图片不会被清理。"/>
                             <StackPanel IsEnabled="{Binding IsChecked, ElementName=RecycleSwitch}">
                                 <TextBlock Text="原图保留时长" Margin="0,10,0,7" FontSize="13"/>
                                 <UniformGrid x:Name="Durations" Columns="4">
-                                    <RadioButton Style="{StaticResource Duration}" Content="12 小时" Tag="12"/>
-                                    <RadioButton Style="{StaticResource Duration}" Content="24 小时" Tag="24"/>
-                                    <RadioButton Style="{StaticResource Duration}" Content="72 小时" Tag="72"/>
-                                    <RadioButton Style="{StaticResource Duration}" Content="7 天" Tag="168"/>
+                                    <RadioButton GroupName="RecycleDuration" Style="{StaticResource Duration}" Content="12 小时" Tag="12"/>
+                                    <RadioButton GroupName="RecycleDuration" Style="{StaticResource Duration}" Content="24 小时" Tag="24"/>
+                                    <RadioButton GroupName="RecycleDuration" Style="{StaticResource Duration}" Content="72 小时" Tag="72"/>
+                                    <RadioButton GroupName="RecycleDuration" Style="{StaticResource Duration}" Content="7 天" Tag="168"/>
                                 </UniformGrid>
                             </StackPanel>
                         </StackPanel>

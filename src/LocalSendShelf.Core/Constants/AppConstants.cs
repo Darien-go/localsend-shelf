@@ -54,4 +54,7 @@ public static class AppConstants
 
     public static string GetDefaultSettingsFilePath()
         => Path.Combine(GetDefaultAppDataDirectory(), "settings.json");
+
+    public static string GetDefaultSessionFilePath()
+        => Path.Combine(GetDefaultAppDataDirectory(), "session.json");
 }

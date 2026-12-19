@@ -35,6 +35,10 @@ public partial class SettingsWindow : Window
         FullscreenSwitch.IsChecked = settings.SuppressPopupInFullscreen;
         StartupSwitch.IsChecked = settings.LaunchAtStartup;
         TimeoutSlider.Value = settings.AutoHideSeconds;
+        DismissSwitch.IsChecked = settings.EnableAutoDismissFromShelf;
+        var dismissOptions = DismissDurations.Children.OfType<RadioButton>();
+        (dismissOptions.FirstOrDefault(r => (string)r.Tag == settings.AutoDismissAfterMinutes.ToString())
+            ?? dismissOptions.ElementAt(2)).IsChecked = true;
         _confirmed = settings.EnableAutoRecycleOriginals && settings.AutoRecycleConfirmedByUser;
         RecycleSwitch.IsChecked = _confirmed;
         var options = Durations.Children.OfType<RadioButton>();
@@ -114,6 +118,7 @@ public partial class SettingsWindow : Window
         }
 
         bool enabled = _confirmed && RecycleSwitch.IsChecked == true;
+        var dismissDuration = DismissDurations.Children.OfType<RadioButton>().First(r => r.IsChecked == true);
         var duration = Durations.Children.OfType<RadioButton>().First(r => r.IsChecked == true);
         var settings = _initial with
         {
@@ -122,6 +127,8 @@ public partial class SettingsWindow : Window
             SuppressPopupInFullscreen = FullscreenSwitch.IsChecked == true,
             AutoHideSeconds = (int)TimeoutSlider.Value,
             LaunchAtStartup = StartupSwitch.IsChecked == true,
+            EnableAutoDismissFromShelf = DismissSwitch.IsChecked == true,
+            AutoDismissAfterMinutes = int.Parse((string)dismissDuration.Tag),
             EnableAutoRecycleOriginals = enabled,
             AutoRecycleConfirmedByUser = enabled,
             AutoRecycleAfterHours = int.Parse((string)duration.Tag)

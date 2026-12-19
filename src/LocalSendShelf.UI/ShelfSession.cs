@@ -1,10 +1,17 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
+using System.Text.Json;
 using System.Windows.Media.Imaging;
 using LocalSendShelf.Core.Models;
 
 namespace LocalSendShelf.UI;
+
+internal sealed record PersistedShelfEntry(
+    string OriginalPath,
+    long FileSizeBytes,
+    DateTimeOffset ArrivedAt,
+    bool IsPinned);
 
 // A single scroll host virtualizes both headers and photo pairs, including a single large batch.
 internal sealed record PhotoRow(PhotoViewModel Left, PhotoViewModel? Right);
@@ -133,6 +140,65 @@ internal sealed class ShelfSession
                 _batches.Remove(batch);
                 Rows.Remove(batch);
             }
+        }
+    }
+
+    public IReadOnlyList<PersistedShelfEntry> ExportSnapshot() =>
+        _tracked.Values
+            .OrderBy(p => p.Item.ArrivedAt)
+            .Select(p => new PersistedShelfEntry(
+                p.Item.OriginalPath,
+                p.Item.FileSizeBytes,
+                p.Item.ArrivedAt,
+                p.Item.IsPinned))
+            .ToArray();
+
+    public List<PhotoViewModel> Restore(IEnumerable<PersistedShelfEntry> entries, int windowSeconds)
+    {
+        var list = entries.OrderBy(e => e.ArrivedAt).ToList();
+        var pinnedPaths = new HashSet<string>(
+            list.Where(e => e.IsPinned).Select(e => e.OriginalPath),
+            StringComparer.OrdinalIgnoreCase);
+        var files = list.Select(e => new FileArrivedEventArgs(e.OriginalPath, e.FileSizeBytes, e.ArrivedAt)).ToList();
+        var added = Add(files, windowSeconds);
+        foreach (var photo in added)
+            if (pinnedPaths.Contains(photo.Item.OriginalPath) && !photo.Item.IsPinned)
+                photo.TogglePin();
+        return added;
+    }
+
+    public List<PhotoViewModel> FindExpiredForDismiss(TimeSpan maxAge, DateTimeOffset now) =>
+        _tracked.Values
+            .Where(p => !p.Item.IsPinned && (now - p.Item.ArrivedAt) >= maxAge)
+            .ToList();
+
+    public static IReadOnlyList<PersistedShelfEntry> LoadSnapshotFile(string filePath)
+    {
+        try
+        {
+            if (!File.Exists(filePath)) return [];
+            using var stream = File.OpenRead(filePath);
+            return JsonSerializer.Deserialize<List<PersistedShelfEntry>>(stream) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    public static void SaveSnapshotFile(string filePath, IReadOnlyList<PersistedShelfEntry> entries)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(entries));
+            File.Move(tmp, filePath, overwrite: true);
+        }
+        catch
+        {
+            // Session persistence is best-effort and must never interrupt the shelf UI.
         }
     }
 

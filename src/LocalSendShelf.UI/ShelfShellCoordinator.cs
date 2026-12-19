@@ -56,6 +56,10 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private readonly Channel<Action> _updates = Channel.CreateBounded<Action>(64);
     private readonly int _parallelism = Math.Min(4, Math.Max(2, Environment.ProcessorCount / 2));
     private readonly SemaphoreSlim _conversions = new(2);
+    private readonly string _sessionFilePath = AppConstants.GetDefaultSessionFilePath();
+    private readonly object _sessionWriteLock = new();
+    private long _sessionVersion;
+    private long _writtenSessionVersion;
     private CancellationTokenSource? _sweep;
     private volatile AppSettings _settings = new();
     private ShelfWindow? _shelf;
@@ -85,6 +89,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
         _shelf = new ShelfWindow(this, _windowIntegration, _session.Rows);
         new WindowInteropHelper(_shelf).EnsureHandle();
+        var restored = RestorePersistedSession();
         Refresh();
         if (_directory == null)
             _trayService.ShowSubtleBalloonIfNeeded(AppConstants.AppName, "未能监听接收目录，请在设置中选择文件夹。");
@@ -96,6 +101,56 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         // A separate queue lets the thumbnail workers move on to the next visible photo.
         for (int i = 0; i < 2; i++) RunBackground(WarmUp);
         RunBackground(Maintenance);
+        if (restored.Count > 0)
+            RunBackground(async token =>
+            {
+                foreach (var photo in restored)
+                    await _jobs.Writer.WriteAsync(photo, token);
+            });
+    }
+
+    private List<PhotoViewModel> RestorePersistedSession()
+    {
+        var saved = ShelfSession.LoadSnapshotFile(_sessionFilePath);
+        if (saved.Count == 0) return [];
+        var now = DateTimeOffset.UtcNow;
+        var maxAge = TimeSpan.FromMinutes(Math.Max(1, _settings.AutoDismissAfterMinutes));
+        var valid = saved.Where(e =>
+            AppConstants.IsSupportedImageFile(e.OriginalPath) &&
+            File.Exists(e.OriginalPath) &&
+            (!_settings.EnableAutoDismissFromShelf || e.IsPinned || (now - e.ArrivedAt) < maxAge)).ToList();
+        var restored = valid.Count > 0 ? _session.Restore(valid, _settings.BatchWindowSeconds) : [];
+        if (valid.Count != saved.Count) PersistSessionSnapshot();
+        return restored;
+    }
+
+    private void PersistSessionSnapshot()
+    {
+        var snapshot = _session.ExportSnapshot();
+        long version = Interlocked.Increment(ref _sessionVersion);
+        _ = Task.Run(() =>
+        {
+            lock (_sessionWriteLock)
+            {
+                if (version <= _writtenSessionVersion) return;
+                ShelfSession.SaveSnapshotFile(_sessionFilePath, snapshot);
+                _writtenSessionVersion = version;
+            }
+        });
+    }
+
+    private int DismissExpiredFromShelfUi()
+    {
+        if (!_settings.EnableAutoDismissFromShelf || _settings.AutoDismissAfterMinutes <= 0)
+            return 0;
+        var expired = _session.FindExpiredForDismiss(
+            TimeSpan.FromMinutes(_settings.AutoDismissAfterMinutes),
+            DateTimeOffset.UtcNow);
+        if (expired.Count == 0) return 0;
+        _session.Remove(expired);
+        Refresh();
+        PersistSessionSnapshot();
+        return expired.Count;
     }
 
     private void Watch(string path)
@@ -198,6 +253,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         }
         _sweep?.Cancel();
         _settings = next;
+        DismissExpiredFromShelfUi();
         Refresh();
     }
 
@@ -233,6 +289,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                 var added = _session.Add(files, _settings.BatchWindowSeconds);
                 if (added.Count != 0)
                 {
+                    PersistSessionSnapshot();
                     Refresh();
                     if (_settings.AutoPopupOnArrival &&
                         (!_settings.SuppressPopupInFullscreen || !_windowIntegration.IsFullscreenAppActive()))
@@ -333,7 +390,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     {
         _sweep?.Cancel();
         photo.TogglePin();
-        _shelf?.Notify(photo.Item.IsPinned ? "已钉住，定时清理将跳过这张照片" : "已取消钉住");
+        PersistSessionSnapshot();
+        _shelf?.Notify(photo.Item.IsPinned ? "已钉住，定时移出和清理都会跳过这张照片" : "已取消钉住");
     }
 
     internal async Task Remove(PhotoViewModel[] photos, bool recycle)
@@ -365,6 +423,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             { Trace.TraceWarning("回收失败：{0}", ex.Message); }
         }
         _session.Remove(removed);
+        PersistSessionSnapshot();
         Refresh();
         string message;
         if (!recycle)
@@ -383,9 +442,17 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private async Task Maintenance(CancellationToken token)
     {
         await Task.Delay(TimeSpan.FromMinutes(1), token);
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(30));
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+        int tickCount = 0;
         do
         {
+            // View-only auto-dismiss runs every minute so short intervals (e.g. 30 min) are accurate.
+            await _dispatcher.InvokeAsync(DismissExpiredFromShelfUi, DispatcherPriority.Background, token);
+
+            bool runHeavyMaintenance = tickCount % 30 == 0;
+            tickCount++;
+            if (!runHeavyMaintenance) continue;
+
             var settings = _settings;
             try
             {
@@ -412,6 +479,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                     await _dispatcher.InvokeAsync(() =>
                     {
                         _session.Remove(missing);
+                        PersistSessionSnapshot();
                         Refresh();
                     }, DispatcherPriority.Background, token);
                 }
