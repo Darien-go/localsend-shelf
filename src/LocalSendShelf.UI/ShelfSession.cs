@@ -13,8 +13,8 @@ internal sealed record PersistedShelfEntry(
     DateTimeOffset ArrivedAt,
     bool IsPinned);
 
-// A single scroll host virtualizes both headers and photo pairs, including a single large batch.
-internal sealed record PhotoRow(PhotoViewModel Left, PhotoViewModel? Right);
+// 3-column virtualized row matching LocalSendHelper's clean card grid density.
+internal sealed record PhotoRow(PhotoViewModel Col0, PhotoViewModel? Col1, PhotoViewModel? Col2);
 
 internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPropertyChanged
 {
@@ -43,8 +43,24 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, FileArrivedEvent
         FileSizeBytes = file.FileSizeBytes
     };
     public BitmapImage? Preview { get; private set; }
-    public string Hint => Item.ErrorMessage ?? Item.FileName;
+    public string Hint => Item.ErrorMessage ?? Item.OriginalPath;
+    public string MetaText => $"{FormatSize(Item.FileSizeBytes)} · {FormatTime(Item.ArrivedAt.LocalDateTime)}";
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    private static string FormatSize(long bytes) => bytes switch
+    {
+        < 1024 => $"{bytes} B",
+        < 1024 * 1024 => $"{bytes / 1024.0:0.0} KB",
+        _ => $"{bytes / (1024.0 * 1024.0):0.0} MB"
+    };
+
+    private static string FormatTime(DateTime local)
+    {
+        var today = DateTime.Today;
+        if (local.Date == today) return local.ToString("HH:mm");
+        if (local.Date == today.AddDays(-1)) return "昨天 " + local.ToString("HH:mm");
+        return local.ToString("MM-dd HH:mm");
+    }
 
     public void TogglePin()
     {
@@ -205,9 +221,12 @@ internal sealed class ShelfSession
     private void UpdateRows(ShelfBatchViewModel batch)
     {
         int index = Rows.IndexOf(batch) + 1;
-        for (int i = 0; i < batch.Photos.Count; i += 2, index++)
+        for (int i = 0; i < batch.Photos.Count; i += 3, index++)
         {
-            var row = new PhotoRow(batch.Photos[i], batch.Photos.ElementAtOrDefault(i + 1));
+            var row = new PhotoRow(
+                batch.Photos[i],
+                batch.Photos.ElementAtOrDefault(i + 1),
+                batch.Photos.ElementAtOrDefault(i + 2));
             if (index < Rows.Count && Rows[index] is PhotoRow old)
             {
                 if (old != row) Rows[index] = row;

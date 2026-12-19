@@ -171,10 +171,20 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
     private void Refresh()
     {
-        _shelf?.Refresh(_session.Count, _directory, Math.Clamp(_settings.AutoHideSeconds, 3, 60));
+        string policy = _settings.EnableAutoDismissFromShelf
+            ? $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}后仅移出显示 · 原图保留"
+            : "原图安全保留";
+        _shelf?.Refresh(_session.Count, _directory, Math.Clamp(_settings.AutoHideSeconds, 3, 60), policy);
         _trayService.UpdateStatusTooltip(_directory == null ? "LocalSend Shelf · 未监听目录"
             : $"LocalSend Shelf · {_session.Count} 张照片");
     }
+
+    private static string FormatMinutes(int minutes) => minutes switch
+    {
+        < 60 => $"{minutes}分钟",
+        var m when m % 60 == 0 => $"{m / 60}小时",
+        _ => $"{minutes}分钟"
+    };
 
     private void Toggle(object? sender, EventArgs e) => Post(ToggleShelfVisibility);
     private void OpenSettings(object? sender, EventArgs e) => Post(OpenSettingsDialog);

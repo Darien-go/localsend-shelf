@@ -1,5 +1,4 @@
 using System.Collections;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
@@ -22,9 +21,9 @@ public partial class ShelfWindow : Window
     private long _lastActive;
     private bool _menuOpen, _dragging, _pressed;
     private int _operations;
-    private int _toastSeq;
     private Point _origin;
     private PhotoViewModel[]? _candidate;
+    private bool _allowClickToCopy;
     internal bool IsPinned => KeepOpen.IsChecked == true;
 
     internal ShelfWindow(ShelfShellCoordinator shell, IWindowIntegrationService integration, IEnumerable rows)
@@ -35,8 +34,8 @@ public partial class ShelfWindow : Window
         Rows.ItemsSource = rows;
         _toastTimer.Tick += (_, _) =>
         {
+            Toast.Visibility = Visibility.Collapsed;
             _toastTimer.Stop();
-            DismissToast(animated: true);
         };
         _idle.Tick += CheckIdle;
         Closed += (_, _) => { _idle.Stop(); _toastTimer.Stop(); };
@@ -55,18 +54,14 @@ public partial class ShelfWindow : Window
         _lastActive = Environment.TickCount64;
         if (IsVisible) return;
         (Left, Top) = _integration.ComputeBottomRightAnchor(_handle, Width, Height);
-        // Keep WPF's visibility/layout in sync with the nonactivating native HWND.
         Show();
         _integration.ShowNoActivate(_handle);
         if (SystemParameters.ClientAreaAnimation)
         {
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             var offset = new TranslateTransform();
             PanelRoot.RenderTransform = offset;
-            offset.BeginAnimation(TranslateTransform.YProperty,
-                new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(160)) { EasingFunction = ease });
-            PanelRoot.BeginAnimation(OpacityProperty,
-                new DoubleAnimation(0.76, 1, TimeSpan.FromMilliseconds(150)) { EasingFunction = ease });
+            offset.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12, 0,
+                TimeSpan.FromMilliseconds(160)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
         _pressed = IsAnyMouseButtonDown();
         _idle.Start();
@@ -77,91 +72,35 @@ public partial class ShelfWindow : Window
         if (!IsVisible) return;
         _idle.Stop();
         _toastTimer.Stop();
-        DismissToast(animated: false);
+        Toast.Visibility = Visibility.Collapsed;
         CancelCandidate();
         _integration.HideWindow(_handle);
         Hide();
     }
 
-    internal void Refresh(int count, string? directory, int timeoutSeconds)
+    internal void Refresh(int count, string? directory, int timeoutSeconds, string policySummary)
     {
         _timeoutSeconds = timeoutSeconds;
         CountLabel.Text = count.ToString();
-        CountBadge.Opacity = count == 0 ? 0.65 : 1.0;
         Empty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        EmptyTitle.Text = directory == null ? "请选择接收目录" : "等待接收照片";
-        PathLabel.Text = directory == null ? "在设置中选择 LocalSend 接收文件夹" : $"正在监听  {directory}";
+        EmptyTitle.Text = directory == null ? "尚未设置接收目录" : "暂无新照片";
+        EmptySubtext.Text = directory == null
+            ? "点击设置选择你的 LocalSend 接收文件夹"
+            : "用手机 LocalSend 传一张照片试试吧";
+        PathLabel.Text = directory == null ? "未监听目录" : $"监听：{directory}";
         PathLabel.ToolTip = directory;
+        PolicyLabel.Text = policySummary;
         FolderButton.IsEnabled = directory != null;
-
-        FooterPathLabel.Text = directory == null ? "未选择接收目录" : CompactPath(directory);
-        FooterPathLabel.ToolTip = directory ?? "在设置中选择 LocalSend 接收文件夹";
-        FooterFolderButton.IsEnabled = directory != null;
-        WatchDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty,
-            directory == null ? "Warning" : "Success");
-    }
-
-    private static string CompactPath(string directory)
-    {
-        var trimmed = directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (trimmed.Length <= 32) return trimmed;
-        var name = Path.GetFileName(trimmed);
-        var parent = Path.GetDirectoryName(trimmed);
-        var parentName = string.IsNullOrEmpty(parent) ? null : Path.GetFileName(parent);
-        if (!string.IsNullOrEmpty(parentName) && !string.IsNullOrEmpty(name))
-            return $"…\\{parentName}\\{name}";
-        return string.IsNullOrEmpty(name) ? trimmed : $"…\\{name}";
+        HeaderFolderButton.IsEnabled = directory != null;
     }
 
     internal void Notify(string message)
     {
         _lastActive = Environment.TickCount64;
-        int seq = ++_toastSeq;
         ToastText.Text = message;
         Toast.Visibility = Visibility.Visible;
-
-        if (SystemParameters.ClientAreaAnimation)
-        {
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            Toast.BeginAnimation(OpacityProperty,
-                new DoubleAnimation(1, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
-            ToastOffset.BeginAnimation(TranslateTransform.YProperty,
-                new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
-        }
-        else
-        {
-            Toast.BeginAnimation(OpacityProperty, null);
-            ToastOffset.BeginAnimation(TranslateTransform.YProperty, null);
-            Toast.Opacity = 1;
-            ToastOffset.Y = 0;
-        }
-
         _toastTimer.Stop();
-        if (seq == _toastSeq) _toastTimer.Start();
-    }
-
-    private void DismissToast(bool animated)
-    {
-        int seq = ++_toastSeq;
-        if (!animated || !SystemParameters.ClientAreaAnimation || Toast.Visibility != Visibility.Visible)
-        {
-            Toast.BeginAnimation(OpacityProperty, null);
-            ToastOffset.BeginAnimation(TranslateTransform.YProperty, null);
-            Toast.Opacity = 0;
-            ToastOffset.Y = 8;
-            Toast.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
-        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease };
-        fade.Completed += (_, _) =>
-        {
-            if (seq == _toastSeq) Toast.Visibility = Visibility.Collapsed;
-        };
-        Toast.BeginAnimation(OpacityProperty, fade);
-        ToastOffset.BeginAnimation(TranslateTransform.YProperty,
-            new DoubleAnimation(6, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
+        _toastTimer.Start();
     }
 
     private void CheckIdle(object? sender, EventArgs e)
@@ -216,6 +155,7 @@ public partial class ShelfWindow : Window
         _menuOpen = false;
         _lastActive = Environment.TickCount64;
     }
+
     private void KeepOpenClick(object sender, RoutedEventArgs e) => _lastActive = Environment.TickCount64;
     private void HideClick(object sender, RoutedEventArgs e) => Collapse();
     private void SettingsClick(object sender, RoutedEventArgs e) => _shell.OpenSettingsDialog();
@@ -228,26 +168,54 @@ public partial class ShelfWindow : Window
         _ => []
     };
 
+    // Batch drag-all handle (drag only)
     private void BeginDrag(object sender, MouseButtonEventArgs e)
     {
         if (_dragging) return;
         _origin = e.GetPosition(this);
         _candidate = Selection(sender);
+        _allowClickToCopy = false;
         if (!CaptureMouse()) _candidate = null;
+        e.Handled = true;
+    }
+
+    // Photo card surface: short click = copy immediately, hold + move = drag out (just like LocalSendHelper!)
+    private void BeginCardInteraction(object sender, MouseButtonEventArgs e)
+    {
+        if (_dragging) return;
+        _origin = e.GetPosition(this);
+        _candidate = Selection(sender);
+        _allowClickToCopy = _candidate.Length == 1;
+        if (!CaptureMouse())
+        {
+            _candidate = null;
+            _allowClickToCopy = false;
+        }
         e.Handled = true;
     }
 
     private void CancelCandidate()
     {
         _candidate = null;
+        _allowClickToCopy = false;
         if (IsMouseCaptured) ReleaseMouseCapture();
     }
 
-    private void OnPointerUp(object sender, MouseButtonEventArgs e) => CancelCandidate();
+    private async void OnPointerUp(object sender, MouseButtonEventArgs e)
+    {
+        var clickPhoto = _allowClickToCopy && _candidate is [var single] ? single : null;
+        CancelCandidate();
+        if (clickPhoto != null && !_dragging)
+            await Run(() => _shell.Copy(clickPhoto), "复制失败，请稍后重试");
+    }
 
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
-        if (e.OriginalSource == this) _candidate = null;
+        if (e.OriginalSource == this)
+        {
+            _candidate = null;
+            _allowClickToCopy = false;
+        }
         base.OnLostMouseCapture(e);
     }
 
@@ -256,11 +224,12 @@ public partial class ShelfWindow : Window
         if (_candidate == null || _dragging) return;
         if (e.LeftButton != MouseButtonState.Pressed) { CancelCandidate(); return; }
         Vector delta = e.GetPosition(this) - _origin;
-        if (Math.Abs(delta.X) < SystemParameters.MinimumHorizontalDragDistance &&
-            Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+        if (Math.Abs(delta.X) < Math.Max(6, SystemParameters.MinimumHorizontalDragDistance) &&
+            Math.Abs(delta.Y) < Math.Max(6, SystemParameters.MinimumVerticalDragDistance)) return;
 
         var photos = _candidate;
         _candidate = null;
+        _allowClickToCopy = false;
         _dragging = true;
         try
         {
@@ -273,10 +242,8 @@ public partial class ShelfWindow : Window
                 Notify("图片已就绪，请再次拖动");
                 return;
             }
-            // Transfer capture to OLE only for the original uninterrupted press.
             ReleaseMouseCapture();
-            _toastTimer.Stop();
-            DismissToast(animated: false);
+            Toast.Visibility = Visibility.Collapsed;
             _shell.StartDrag(paths);
         }
         catch (OperationCanceledException) { }
