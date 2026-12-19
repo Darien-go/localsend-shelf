@@ -1,4 +1,4 @@
-using ImageMagick;
+using System.IO;
 
 namespace LocalSendShelf.Image;
 
@@ -49,16 +49,15 @@ internal static class CacheFiles
         }
     }
 
-    public static void WriteJpeg(MagickImage image, string path, int quality, CancellationToken ct)
+    public static void WriteBytes(byte[] data, string path, CancellationToken ct)
     {
         string temp = Path.Combine(Path.GetDirectoryName(path)!, $"{Guid.NewGuid():N}.tmp");
         SweepLock.EnterReadLock();
         try
         {
             ct.ThrowIfCancellationRequested();
-            image.Quality = (uint)quality;
             using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                image.Write(output, MagickFormat.Jpeg);
+                output.Write(data, 0, data.Length);
 
             ct.ThrowIfCancellationRequested();
             File.Move(temp, path, overwrite: true);
