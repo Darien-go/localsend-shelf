@@ -40,21 +40,48 @@ public sealed class FileSafetyTests
     {
         using var dir = new TempDirectory();
         var expired = dir.CreateFile($"LocalSendShelf-test-回收-{Guid.NewGuid():N}.jpg");
+        File.SetLastWriteTimeUtc(expired, DateTime.UtcNow.AddHours(-48));
         var pinned = dir.CreateFile("pinned.jpg");
+        File.SetLastWriteTimeUtc(pinned, DateTime.UtcNow.AddHours(-48));
         var recent = dir.CreateFile("recent.jpg");
         var untracked = dir.CreateFile("untracked.jpg");
+        var settings = Authorized with { WatchDirectory = dir.Root };
         ShelfItem[] tracked =
         [
             Item(expired), Item(pinned) with { IsPinned = true },
             Item(recent) with { ArrivedAt = DateTimeOffset.UtcNow.AddMinutes(-10) },
             Item(dir.FilePath("missing.jpg"))
         ];
-        Assert.Equal(1, await _service.RunAutoRecycleSweepAsync(tracked, Authorized));
+        Assert.Equal(1, await _service.RunAutoRecycleSweepAsync(tracked, settings));
         Assert.False(File.Exists(expired));
         Assert.True(File.Exists(pinned));
         Assert.True(File.Exists(recent));
         Assert.True(File.Exists(untracked));
-        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync(tracked, Authorized));
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync(tracked, settings));
+    }
+
+    [Fact]
+    public async Task Sweep_SkipsReplacedOrModifiedOrOutOfScopeFiles()
+    {
+        using var dir = new TempDirectory();
+        using var otherDir = new TempDirectory();
+
+        var sizeChanged = dir.FilePath("replaced.jpg");
+        File.WriteAllBytes(sizeChanged, [1, 2, 3, 4, 5, 6]);
+        File.SetLastWriteTimeUtc(sizeChanged, DateTime.UtcNow.AddHours(-48));
+
+        var newlyModified = dir.CreateFile("modified.jpg"); // LastWriteTimeUtc = now (> ArrivedAt + 2min)
+
+        var outsideFile = otherDir.CreateFile("outside.jpg");
+        File.SetLastWriteTimeUtc(outsideFile, DateTime.UtcNow.AddHours(-48));
+
+        var settings = Authorized with { WatchDirectory = dir.Root };
+        ShelfItem[] tracked = [Item(sizeChanged), Item(newlyModified), Item(outsideFile)];
+
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync(tracked, settings));
+        Assert.True(File.Exists(sizeChanged));
+        Assert.True(File.Exists(newlyModified));
+        Assert.True(File.Exists(outsideFile));
     }
 
     [Fact]

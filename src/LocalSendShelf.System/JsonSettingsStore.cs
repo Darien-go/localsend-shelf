@@ -23,13 +23,25 @@ public sealed class JsonSettingsStore : ISettingsStore
         try
         {
             using var stream = File.Open(_settingsFilePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            return JsonSerializer.Deserialize<AppSettings>(stream) ?? new AppSettings();
+            var loaded = JsonSerializer.Deserialize<AppSettings>(stream) ?? new AppSettings();
+            return Sanitize(loaded);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             return new AppSettings();
         }
     }
+
+    private static AppSettings Sanitize(AppSettings settings) => settings with
+    {
+        AutoHideSeconds = Math.Clamp(settings.AutoHideSeconds, 3, 300),
+        BatchWindowSeconds = Math.Clamp(settings.BatchWindowSeconds, 1, 60),
+        HeicJpegQuality = Math.Clamp(settings.HeicJpegQuality, 60, 100),
+        MaxCacheSizeBytes = Math.Clamp(settings.MaxCacheSizeBytes, 32L * 1024 * 1024, 8L * 1024 * 1024 * 1024),
+        CacheTtlHours = Math.Clamp(settings.CacheTtlHours, 1, 720),
+        AutoDismissAfterMinutes = Math.Clamp(settings.AutoDismissAfterMinutes, 5, 10080),
+        AutoRecycleAfterHours = Math.Clamp(settings.AutoRecycleAfterHours, 1, 720)
+    };
 
     public void Save(AppSettings settings)
     {

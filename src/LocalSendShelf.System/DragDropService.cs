@@ -15,8 +15,9 @@ public sealed class DragDropService : IDragDropService
         bool Drag()
         {
             Wpf.DependencyObject? source = app?.Windows.OfType<Wpf.Window>().FirstOrDefault(w => w.IsVisible);
+            if (source == null) return false;
             var data = new Wpf.DataObject(Wpf.DataFormats.FileDrop, existingPaths);
-            return Wpf.DragDrop.DoDragDrop(source ?? new Wpf.DependencyObject(), data, Wpf.DragDropEffects.Copy)
+            return Wpf.DragDrop.DoDragDrop(source, data, Wpf.DragDropEffects.Copy)
                 != Wpf.DragDropEffects.None;
         }
 

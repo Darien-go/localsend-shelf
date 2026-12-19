@@ -25,20 +25,28 @@ internal static class CacheFiles
 
     public static bool TryTouch(string path)
     {
-        var file = new FileInfo(path);
-        if (!file.Exists || file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.Length == 0)
-            return false;
-
+        SweepLock.EnterReadLock();
         try
         {
-            // Windows may defer or disable automatic access time updates.
-            file.LastAccessTimeUtc = DateTime.UtcNow;
+            var file = new FileInfo(path);
+            if (!file.Exists || file.Attributes.HasFlag(FileAttributes.ReparsePoint) || file.Length == 0)
+                return false;
+
+            try
+            {
+                // Windows may defer or disable automatic access time updates.
+                file.LastAccessTimeUtc = DateTime.UtcNow;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return File.Exists(path);
+            }
+            return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        finally
         {
-            return File.Exists(path);
+            SweepLock.ExitReadLock();
         }
-        return true;
     }
 
     public static void WriteJpeg(MagickImage image, string path, int quality, CancellationToken ct)
@@ -73,7 +81,7 @@ internal static class CacheFiles
         SweepLock.EnterWriteLock();
         try
         {
-            if (!IsLocalDirectory(new DirectoryInfo(root)))
+            if (!IsSafeLocalDirectory(new DirectoryInfo(root)))
                 return;
 
             var now = DateTime.UtcNow;
@@ -85,13 +93,17 @@ internal static class CacheFiles
                 try
                 {
                     var directory = new DirectoryInfo(Path.Combine(root, name));
-                    if (!IsLocalDirectory(directory))
+                    if (!IsSafeLocalDirectory(directory))
                         continue;
 
                     foreach (var file in directory.EnumerateFiles())
                     {
                         ct.ThrowIfCancellationRequested();
                         if (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                            continue;
+                        // Only ever touch Shelf's own generated artifacts (.jpg / .tmp).
+                        if (!file.Extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) &&
+                            !file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase))
                             continue;
                         if (file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase) ||
                             now - file.LastWriteTimeUtc >= ttl)
@@ -130,8 +142,16 @@ internal static class CacheFiles
         }
     }
 
-    private static bool IsLocalDirectory(DirectoryInfo directory)
-        => directory.Exists && !directory.Attributes.HasFlag(FileAttributes.ReparsePoint);
+    private static bool IsSafeLocalDirectory(DirectoryInfo directory)
+    {
+        if (!directory.Exists) return false;
+        for (var current = directory; current != null; current = current.Parent)
+        {
+            if (current.Exists && current.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                return false;
+        }
+        return true;
+    }
 
     private static bool TryDelete(string path)
     {

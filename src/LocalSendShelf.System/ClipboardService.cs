@@ -51,9 +51,7 @@ public sealed class ClipboardService : IClipboardService
 
     private static Task OnStaAsync(Action action, CancellationToken ct)
     {
-        if (Wpf.Application.Current?.Dispatcher is { HasShutdownStarted: false } dispatcher)
-            return dispatcher.InvokeAsync(action, DispatcherPriority.Normal, ct).Task;
-
+        // Always execute clipboard writes on a dedicated STA thread so retries/Flush never stall WPF UI rendering.
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
