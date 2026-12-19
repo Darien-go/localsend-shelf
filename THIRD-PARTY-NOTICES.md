@@ -5,7 +5,7 @@ LocalSend Shelf is licensed under the MIT License (see `LICENSE`).
 This project dynamically links or bundles the following third-party open-source components:
 
 1. **.NET 10 Runtime & WPF (`Microsoft.NETCore.App` / `Microsoft.WindowsDesktop.App`)**
-   - License: MIT License (Copyright (c) .NET Foundation and Contributors)
+   - License: MIT License (Copyright (c) .NET Foundation and Contributors) — full license text bundled in [licenses/dotnet-LICENSE.txt](licenses/dotnet-LICENSE.txt)
    - Project: https://github.com/dotnet/runtime · https://github.com/dotnet/wpf
    - Note: Included inside self-contained portable Windows releases so end users can run `LocalSendShelf.exe` without separately installing .NET.
 

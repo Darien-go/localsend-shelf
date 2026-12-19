@@ -9,8 +9,8 @@ $ErrorActionPreference = "Stop"
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
     throw "Invalid Version format: '$Version'. Expected semantic version like 0.2.0."
 }
-if ($Runtime -notin @("win-x64", "win-arm64")) {
-    throw "Unsupported Runtime: '$Runtime'. Allowed values: win-x64, win-arm64."
+if ($Runtime -notin @("win-x64")) {
+    throw "Unsupported Runtime: '$Runtime'. This project targets x64 (Magick.NET-Q8-x64); allowed value: win-x64."
 }
 
 $repoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
@@ -43,18 +43,23 @@ Write-Host "Publishing Single-File LocalSend Shelf v$Version ($Runtime, self-con
 
 # Single-File bundles all managed DLLs & .NET runtime into LocalSendShelf.exe while keeping
 # Magick.Native-Q8-x64.dll separate on disk for clean LGPL-3.0 dynamic linking compliance.
-dotnet publish $appProj `
-    -c Release `
-    -r $Runtime `
-    --no-restore `
-    --self-contained $selfContainedArg `
-    -p:Version=$Version `
-    -p:PublishSingleFile=true `
-    -p:EnableCompressionInSingleFile=true `
-    -p:IncludeNativeLibrariesForSelfExtract=false `
-    -p:DebugSymbols=false `
-    -p:DebugType=none `
-    -o $stageDir
+$publishArgs = @(
+    "publish", $appProj,
+    "-c", "Release",
+    "-r", $Runtime,
+    "--no-restore",
+    "--self-contained", $selfContainedArg,
+    "-p:Version=$Version",
+    "-p:PublishSingleFile=true",
+    "-p:IncludeNativeLibrariesForSelfExtract=false",
+    "-p:DebugSymbols=false",
+    "-p:DebugType=none",
+    "-o", $stageDir
+)
+if (-not $FrameworkDependent) {
+    $publishArgs += "-p:EnableCompressionInSingleFile=true"
+}
+& dotnet @publishArgs
 
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE"
