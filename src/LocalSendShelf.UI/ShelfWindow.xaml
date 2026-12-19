@@ -173,12 +173,17 @@
                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
                                       Width="28" Height="26" Padding="0" Click="KeepOpenClick" Margin="0,0,4,0"
                                       ToolTip="钉住面板，防止自动收起"/>
-                        <Button x:Name="HeaderFolderButton" Style="{StaticResource HeaderPill}" Content="目录"
-                                Padding="8,4" Click="FolderClick" Margin="0,0,4,0" ToolTip="打开 LocalSend 接收文件夹"/>
-                        <Button Style="{StaticResource HeaderPill}" Content="设置"
-                                Padding="8,4" Click="SettingsClick" Margin="0,0,4,0" ToolTip="偏好设置"/>
-                        <Button Style="{StaticResource HeaderPill}" Content="✕" Padding="7,4"
-                                Click="HideClick" ToolTip="收起面板"/>
+                        <Button x:Name="HeaderFolderButton" Style="{StaticResource HeaderPill}" Content="&#xE8B7;"
+                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
+                                Width="28" Height="26" Padding="0" Click="FolderClick" Margin="0,0,4,0"
+                                ToolTip="打开 LocalSend 接收文件夹"/>
+                        <Button Style="{StaticResource HeaderPill}" Content="&#xE713;"
+                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
+                                Width="28" Height="26" Padding="0" Click="SettingsClick" Margin="0,0,4,0"
+                                ToolTip="偏好设置"/>
+                        <Button Style="{StaticResource HeaderPill}" Content="&#xE711;"
+                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11"
+                                Width="28" Height="26" Padding="0" Click="HideClick" ToolTip="收起面板"/>
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
