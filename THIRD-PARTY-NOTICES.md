@@ -2,19 +2,26 @@
 
 LocalSend Shelf is licensed under the MIT License (see `LICENSE`).
 
-This project dynamically links or bundles the following third-party open-source components:
+This project links or bundles the following third-party open-source components:
 
 1. **.NET 10 Runtime & WPF (`Microsoft.NETCore.App` / `Microsoft.WindowsDesktop.App`)**
    - License: MIT License (Copyright (c) .NET Foundation and Contributors) — full license text bundled in [licenses/dotnet-LICENSE.txt](licenses/dotnet-LICENSE.txt)
    - Project: https://github.com/dotnet/runtime · https://github.com/dotnet/wpf
-   - Note: Included inside self-contained portable Windows releases so end users can run `LocalSendShelf.exe` without separately installing .NET.
+   - Note: Bundled only in self-contained portable (`portable`) releases so end users can run `LocalSendShelf.exe` offline without separately installing .NET. Lightweight (`lightweight`) releases use the system-installed .NET 10 Desktop Runtime.
 
-2. **Magick.NET (`Magick.NET-Q8-x64` 14.17.2)**
-   - Wrapper License: Apache License 2.0 / ImageMagick License
-   - Project: https://github.com/dlemstra/Magick.NET
-   - Complete upstream copyright and component notices (including `libheif`, `libde265`, `libjpeg-turbo`, `libpng`, `libwebp`, `lcms2`, and all other bundled delegates): see [licenses/Magick.NET-Notice.txt](licenses/Magick.NET-Notice.txt), which is distributed alongside every binary release.
-   - Note: `Magick.Native-Q8-x64.dll` is kept as a separate dynamically linked native library alongside `LocalSendShelf.exe` so users can inspect or replace it independently in accordance with LGPL-3.0 obligations for codecs such as `libheif` / `libde265`.
+2. **Openize.HEIC (`Openize.HEIC` 26.9.0)**
+   - License: Openize License (BSD-2-Clause derived, with HEVC/H.265 third-party patent notice; Copyright (c) 2024-2026 Openize Pty Ltd.) — full license text bundled in [licenses/Openize.HEIC-LICENSE.txt](licenses/Openize.HEIC-LICENSE.txt)
+   - Project: https://products.openize.com/heic/net/
+   - Note: Pure managed C# fallback HEIC/HEIF decoder used when Windows Imaging Component (WIC) does not have the optional Microsoft Store HEIF/HEVC extension installed.
 
-3. **xUnit.net** (test projects only, not shipped in release binaries)
+3. **MetadataExtractor (`MetadataExtractor` 2.9.0)** *(transitive dependency of Openize.HEIC)*
+   - License: Apache License 2.0 (Copyright Drew Noakes 2002-2024)
+   - Project: https://github.com/drewnoakes/metadata-extractor-dotnet
+
+4. **XmpCore (`XmpCore` 6.1.10.1)** *(transitive dependency of MetadataExtractor)*
+   - License: BSD-3-Clause / Adobe XMP Library License (Copyright 2015-2021 Drew Noakes & contributors; ported from Adobe XMP SDK)
+   - Project: https://github.com/drewnoakes/xmp-core-dotnet
+
+5. **xUnit.net** (test projects only, not shipped in release binaries)
    - License: Apache License 2.0
    - Project: https://github.com/xunit/xunit
