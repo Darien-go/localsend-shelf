@@ -1,0 +1,96 @@
+using LocalSendShelf.Core.Models;
+
+namespace LocalSendShelf.Core.Abstractions;
+
+public interface ILocalSendDiscoveryService
+{
+    LocalSendDirectoryProbeResult DetectReceiveDirectory();
+}
+
+public interface IFileWatcherService : IDisposable
+{
+    event EventHandler<FileArrivedEventArgs>? ImageArrived;
+    string? CurrentDirectory { get; }
+    void Start(string directoryPath);
+    void Stop();
+}
+
+public interface ITrayService : IDisposable
+{
+    event EventHandler? PrimaryClick;
+    event EventHandler? OpenFolderRequested;
+    event EventHandler? OpenSettingsRequested;
+    event EventHandler? ExitRequested;
+
+    void Initialize();
+    void UpdateStatusTooltip(string text);
+    void ShowSubtleBalloonIfNeeded(string title, string message);
+}
+
+public interface IWindowIntegrationService
+{
+    /// <summary>Apply WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW and hook WM_MOUSEACTIVATE -> MA_NOACTIVATE.</summary>
+    void ConfigureShelfWindow(nint hwnd);
+
+    /// <summary>Show window without activating or stealing foreground focus.</summary>
+    void ShowNoActivate(nint hwnd);
+
+    /// <summary>Hide window cleanly via Win32 SW_HIDE.</summary>
+    void HideWindow(nint hwnd);
+
+    /// <summary>Apply Win11 rounded corners, dark/light immersive mode, and Acrylic backdrop.</summary>
+    void ApplyWin11Backdrop(nint hwnd, bool darkMode);
+
+    /// <summary>Check whether Windows AppsUseLightTheme is dark mode.</summary>
+    bool IsSystemDarkModeEnabled();
+
+    /// <summary>Compute bottom-right anchor above taskbar in DIP coordinates, DPI-aware.</summary>
+    (double Left, double Top) ComputeBottomRightAnchor(
+        nint hwnd,
+        double windowWidthDip,
+        double windowHeightDip,
+        double marginDip = 12);
+
+    /// <summary>Detect whether the foreground app is running in fullscreen/presentation/D3D exclusive mode.</summary>
+    bool IsFullscreenAppActive();
+}
+
+public interface IDragDropService
+{
+    /// <summary>Initiate a native Windows OLE CF_HDROP drag operation for one or more files.</summary>
+    bool StartFileDrag(IReadOnlyList<string> filePaths);
+}
+
+public interface IClipboardService
+{
+    /// <summary>Copy image prioritizing social/AI/web direct paste (PNG + CF_DIB, without CF_HDROP).</summary>
+    Task CopyImageForWebAndSocialAsync(
+        string compatibleFilePath,
+        byte[] pngBytes,
+        CancellationToken ct = default);
+}
+
+public interface IFileSafetyService
+{
+    /// <summary>Safely move a file into the Windows Recycle Bin (undoable, never permanent delete).</summary>
+    Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default);
+
+    /// <summary>
+    /// Run B-tier scheduled original-file recycle sweep ONLY when explicitly enabled AND confirmed by user,
+    /// skipping pinned items and always using the Windows Recycle Bin.
+    /// </summary>
+    Task<int> RunAutoRecycleSweepAsync(
+        IEnumerable<ShelfItem> trackedItems,
+        AppSettings settings,
+        CancellationToken ct = default);
+
+    void SetLaunchAtStartup(bool enabled, string executablePath);
+    void RevealInExplorer(string filePath);
+    void OpenFolder(string directoryPath);
+}
+
+public interface ISettingsStore
+{
+    AppSettings Load();
+    void Save(AppSettings settings);
+}

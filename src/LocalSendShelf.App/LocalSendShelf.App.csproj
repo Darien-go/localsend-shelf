@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>12.0</LangVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>LocalSendShelf</AssemblyName>
+    <RootNamespace>LocalSendShelf.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LocalSendShelf.Core\LocalSendShelf.Core.csproj" />
+    <ProjectReference Include="..\LocalSendShelf.Image\LocalSendShelf.Image.csproj" />
+    <ProjectReference Include="..\LocalSendShelf.System\LocalSendShelf.System.csproj" />
+    <ProjectReference Include="..\LocalSendShelf.UI\LocalSendShelf.UI.csproj" />
+  </ItemGroup>
+</Project>
