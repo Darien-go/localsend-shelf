@@ -177,6 +177,13 @@ internal sealed class ShelfSession
         }
     }
 
+    public void Clear()
+    {
+        _tracked.Clear();
+        _batches.Clear();
+        Rows.Clear();
+    }
+
     public IReadOnlyList<PersistedShelfEntry> ExportSnapshot(IEnumerable<ShelfItem>? hiddenRecycleItems = null)
     {
         var list = _tracked.Values
