@@ -72,6 +72,9 @@ public interface IClipboardService
 
 public interface IFileSafetyService
 {
+    /// <summary>Capture a stable local NTFS file identity (volume serial + file index) for safe re-verification; returns null if unavailable or reparse point.</summary>
+    string? CaptureFileIdentity(string filePath) => null;
+
     /// <summary>Safely move a file into the Windows Recycle Bin (undoable, never permanent delete).</summary>
     Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default);
 

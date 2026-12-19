@@ -17,6 +17,8 @@ public sealed record ShelfItem
     public required string Extension { get; init; }
     public required long FileSizeBytes { get; init; }
     public required DateTimeOffset ArrivedAt { get; init; }
+    public long FileLastWriteUtcTicks { get; init; }
+    public string? FileIdentityKey { get; init; }
 
     public bool IsHeic => Extension.Equals(".heic", StringComparison.OrdinalIgnoreCase)
                        || Extension.Equals(".heif", StringComparison.OrdinalIgnoreCase);
