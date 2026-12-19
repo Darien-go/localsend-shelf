@@ -144,13 +144,16 @@ public sealed class FileSafetyService : IFileSafetyService
         foreach (var group in trackedItems.GroupBy(item => NormalizePath(item.OriginalPath), StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
+            // Every record for this path must identify the same original, including older entries.
+            var original = group.First();
             if (group.Key is not { } path ||
                 !string.Equals(Path.GetDirectoryName(path), authorizedDir, StringComparison.OrdinalIgnoreCase) ||
-                group.Any(item => item.IsPinned || (now - item.ArrivedAt).TotalHours < settings.AutoRecycleAfterHours))
+                RecordedSnapshot(original) is not { } expected ||
+                group.Any(item => item.IsPinned || (now - item.ArrivedAt).TotalHours < settings.AutoRecycleAfterHours ||
+                                  RecordedSnapshot(item) != expected))
                 continue;
 
-            var latest = group.MaxBy(item => item.ArrivedAt)!;
-            if (await RecycleAsync(path, new AutoRecycleRequest(authorizedDir, latest), ct).ConfigureAwait(false))
+            if (await RecycleAsync(path, new AutoRecycleRequest(authorizedDir, original), ct).ConfigureAwait(false))
                 count++;
         }
 
@@ -206,6 +209,14 @@ public sealed class FileSafetyService : IFileSafetyService
 
     private readonly record struct FileSnapshot(string Identity, long Length, long WriteTicks);
 
+    private static FileSnapshot? RecordedSnapshot(ShelfItem item)
+    {
+        if (string.IsNullOrWhiteSpace(item.FileIdentityKey) || item.FileSizeBytes <= 0 || item.FileLastWriteUtcTicks <= 0)
+            return null;
+
+        return new FileSnapshot(item.FileIdentityKey, item.FileSizeBytes, item.FileLastWriteUtcTicks);
+    }
+
     // Read identity, size and timestamp from the same handle so they cannot describe different files.
     private static FileSnapshot? ReadSnapshot(string path)
     {
@@ -231,16 +242,11 @@ public sealed class FileSafetyService : IFileSafetyService
     private static FileSnapshot? ValidateTarget(string path, AutoRecycleRequest? request)
     {
         if (request == null) return ReadSnapshot(path);
-        var item = request.Item;
         if (!string.Equals(Path.GetDirectoryName(path), request.Directory, StringComparison.OrdinalIgnoreCase) ||
-            ReadSnapshot(path) is not { } file || file.Length != item.FileSizeBytes ||
-            (item.FileIdentityKey != null && file.Identity != item.FileIdentityKey))
+            RecordedSnapshot(request.Item) is not { } expected)
             return null;
 
-        bool matches = item.FileLastWriteUtcTicks != 0
-            ? file.WriteTicks == item.FileLastWriteUtcTicks
-            : file.WriteTicks <= item.ArrivedAt.UtcTicks + TimeSpan.TicksPerMinute * 2;
-        return matches ? file : null;
+        return ReadSnapshot(path) == expected ? expected : null;
     }
 
     private static void StartExplorer(string path, bool select)

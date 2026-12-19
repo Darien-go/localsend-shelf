@@ -34,7 +34,7 @@ public sealed class FileSafetyTests
             AutoRecycleAfterHours = hours
         };
 
-        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([Item(file)], settings));
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([RecordedItem(file)], settings));
         Assert.True(File.Exists(file));
     }
 
@@ -64,8 +64,69 @@ public sealed class FileSafetyTests
         File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddHours(-48));
         var settings = Authorized(dir) with { WatchDirectory = dir.Root, AutoRecycleAuthorizedDirectory = authorization };
 
-        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([Item(file)], settings));
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([RecordedItem(file)], settings));
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(file));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task Sweep_RefusesMissingFileIdentity(string? identity)
+    {
+        using var dir = new TempDirectory();
+        var path = dir.CreateFile("no-identity.jpg");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-48));
+        var item = RecordedItem(path) with { FileIdentityKey = identity };
+
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([item], Authorized(dir)));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path));
+        Assert.Null(FileSafetyService.RecycleProgressSink.Prepare(path, new(dir.Root, item), default));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public async Task Sweep_RefusesMissingOrInvalidWriteTicks(long ticks)
+    {
+        using var dir = new TempDirectory();
+        var path = dir.CreateFile("no-timestamp.jpg");
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-48));
+        var item = RecordedItem(path) with { FileLastWriteUtcTicks = ticks };
+
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([item], Authorized(dir)));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path));
+        Assert.Null(FileSafetyService.RecycleProgressSink.Prepare(path, new(dir.Root, item), default));
+    }
+
+    [Fact]
+    public async Task Sweep_RefusesZeroSizeEvenWhenItMatchesTheFile()
+    {
+        using var dir = new TempDirectory();
+        var path = dir.FilePath("empty.jpg");
+        File.WriteAllBytes(path, []);
+        var item = RecordedItem(path);
+
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([item], Authorized(dir)));
+        Assert.True(File.Exists(path));
+        Assert.Null(FileSafetyService.RecycleProgressSink.Prepare(path, new(dir.Root, item), default));
+    }
+
+    [Fact]
+    public async Task Sweep_RefusesIncompleteOrConflictingDuplicateRecords()
+    {
+        using var dir = new TempDirectory();
+        var path = dir.CreateFile("duplicate.jpg");
+        var original = RecordedItem(path);
+        var older = original with { ArrivedAt = original.ArrivedAt.AddHours(-1) };
+        var incomplete = older with { FileIdentityKey = null };
+        var conflicting = older with { FileLastWriteUtcTicks = original.FileLastWriteUtcTicks + 1 };
+
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([original, incomplete], Authorized(dir)));
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([conflicting, original], Authorized(dir)));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path));
+        Assert.Equal(1, await _service.RunAutoRecycleSweepAsync([older, original], Authorized(dir)));
+        Assert.False(File.Exists(path));
     }
 
     [Fact]
@@ -115,12 +176,14 @@ public sealed class FileSafetyTests
         File.SetLastWriteTimeUtc(pinned, DateTime.UtcNow.AddHours(-48));
         var recent = dir.CreateFile("recent.jpg");
         var untracked = dir.CreateFile("untracked.jpg");
+        var missing = RecordedItem(dir.CreateFile("missing.jpg"));
+        File.Delete(missing.OriginalPath);
         var settings = Authorized(dir);
         ShelfItem[] tracked =
         [
-            Item(expired), Item(pinned) with { IsPinned = true },
-            Item(recent) with { ArrivedAt = DateTimeOffset.UtcNow.AddMinutes(-10) },
-            Item(dir.FilePath("missing.jpg"))
+            RecordedItem(expired), RecordedItem(pinned) with { IsPinned = true },
+            RecordedItem(recent) with { ArrivedAt = DateTimeOffset.UtcNow.AddMinutes(-10) },
+            missing
         ];
         Assert.Equal(1, await _service.RunAutoRecycleSweepAsync(tracked, settings));
         Assert.False(File.Exists(expired));
@@ -136,17 +199,21 @@ public sealed class FileSafetyTests
         using var dir = new TempDirectory();
         using var otherDir = new TempDirectory();
 
-        var sizeChanged = dir.FilePath("replaced.jpg");
+        var sizeChanged = dir.CreateFile("replaced.jpg");
+        var beforeResize = RecordedItem(sizeChanged);
         File.WriteAllBytes(sizeChanged, [1, 2, 3, 4, 5, 6]);
-        File.SetLastWriteTimeUtc(sizeChanged, DateTime.UtcNow.AddHours(-48));
+        File.SetLastWriteTimeUtc(sizeChanged, new DateTime(beforeResize.FileLastWriteUtcTicks, DateTimeKind.Utc));
 
-        var newlyModified = dir.CreateFile("modified.jpg"); // LastWriteTimeUtc = now (> ArrivedAt + 2min)
+        var newlyModified = dir.CreateFile("modified.jpg");
+        File.SetLastWriteTimeUtc(newlyModified, DateTime.UtcNow.AddHours(-48));
+        var beforeEdit = RecordedItem(newlyModified);
+        File.SetLastWriteTimeUtc(newlyModified, DateTime.UtcNow);
 
         var outsideFile = otherDir.CreateFile("outside.jpg");
         File.SetLastWriteTimeUtc(outsideFile, DateTime.UtcNow.AddHours(-48));
 
         var settings = Authorized(dir) with { WatchDirectory = otherDir.Root };
-        ShelfItem[] tracked = [Item(sizeChanged), Item(newlyModified), Item(outsideFile)];
+        ShelfItem[] tracked = [beforeResize, beforeEdit, RecordedItem(outsideFile)];
 
         Assert.Equal(0, await _service.RunAutoRecycleSweepAsync(tracked, settings));
         Assert.True(File.Exists(sizeChanged));
@@ -157,7 +224,7 @@ public sealed class FileSafetyTests
         var unbound = Authorized(dir) with { WatchDirectory = null, AutoRecycleAuthorizedDirectory = null };
         var expiredUnbound = dir.CreateFile("unbound.jpg");
         File.SetLastWriteTimeUtc(expiredUnbound, DateTime.UtcNow.AddHours(-48));
-        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([Item(expiredUnbound)], unbound));
+        Assert.Equal(0, await _service.RunAutoRecycleSweepAsync([RecordedItem(expiredUnbound)], unbound));
         Assert.True(File.Exists(expiredUnbound));
     }
 
@@ -171,8 +238,8 @@ public sealed class FileSafetyTests
         File.SetLastWriteTimeUtc(recent, DateTime.UtcNow.AddHours(-48));
         ShelfItem[] tracked =
         [
-            Item(dir.FilePath(@".\PINNED.jpg")) with { IsPinned = true }, Item(pinned),
-            Item(recent), Item(dir.FilePath(@"sub\..\recent.jpg")) with { ArrivedAt = DateTimeOffset.UtcNow }
+            RecordedItem(dir.FilePath(@".\PINNED.jpg")) with { IsPinned = true }, RecordedItem(pinned),
+            RecordedItem(recent), RecordedItem(dir.FilePath(@"sub\..\recent.jpg")) with { ArrivedAt = DateTimeOffset.UtcNow }
         ];
         Assert.Equal(0, await _service.RunAutoRecycleSweepAsync(tracked, Authorized(dir)));
         Assert.True(File.Exists(pinned));
@@ -190,7 +257,7 @@ public sealed class FileSafetyTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             _service.MoveToRecycleBinAsync(file, new CancellationToken(true)));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            _service.RunAutoRecycleSweepAsync([Item(file)], Authorized(dir), new CancellationToken(true)));
+            _service.RunAutoRecycleSweepAsync([RecordedItem(file)], Authorized(dir), new CancellationToken(true)));
         Assert.True(File.Exists(file));
     }
 
@@ -265,22 +332,17 @@ public sealed class FileSafetyTests
         var id = _service.CaptureFileIdentity(path);
         Assert.NotNull(id);
         var file = new FileInfo(path);
-        return Item(path) with
+        return new ShelfItem
         {
+            Id = Guid.NewGuid().ToString("N"),
+            BatchId = "test",
+            OriginalPath = path,
+            FileName = file.Name,
+            Extension = file.Extension,
+            ArrivedAt = DateTimeOffset.UtcNow.AddHours(-48),
             FileIdentityKey = id,
             FileLastWriteUtcTicks = file.LastWriteTimeUtc.Ticks,
             FileSizeBytes = file.Length
         };
     }
-
-    private static ShelfItem Item(string path) => new()
-    {
-        Id = Guid.NewGuid().ToString("N"),
-        BatchId = "test",
-        OriginalPath = path,
-        FileName = Path.GetFileName(path),
-        Extension = Path.GetExtension(path),
-        FileSizeBytes = 3,
-        ArrivedAt = DateTimeOffset.UtcNow.AddHours(-48)
-    };
 }
