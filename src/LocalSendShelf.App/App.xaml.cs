@@ -6,7 +6,7 @@ using LocalSendShelf.Image;
 using LocalSendShelf.System;
 using LocalSendShelf.UI;
 
-namespace LocalSendShelf.App;
+namespace LocalSendShelfHost;
 
 public partial class App : Application
 {
