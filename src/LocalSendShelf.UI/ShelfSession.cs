@@ -13,8 +13,8 @@ internal sealed record PersistedShelfEntry(
     DateTimeOffset ArrivedAt,
     bool IsPinned);
 
-// 3-column virtualized row matching LocalSendHelper's clean card grid density.
-internal sealed record PhotoRow(PhotoViewModel Col0, PhotoViewModel? Col1, PhotoViewModel? Col2);
+// 2-column virtualized row for a compact, balanced bottom-right shelf.
+internal sealed record PhotoRow(PhotoViewModel Col0, PhotoViewModel? Col1);
 
 internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPropertyChanged
 {
@@ -221,12 +221,11 @@ internal sealed class ShelfSession
     private void UpdateRows(ShelfBatchViewModel batch)
     {
         int index = Rows.IndexOf(batch) + 1;
-        for (int i = 0; i < batch.Photos.Count; i += 3, index++)
+        for (int i = 0; i < batch.Photos.Count; i += 2, index++)
         {
             var row = new PhotoRow(
                 batch.Photos[i],
-                batch.Photos.ElementAtOrDefault(i + 1),
-                batch.Photos.ElementAtOrDefault(i + 2));
+                batch.Photos.ElementAtOrDefault(i + 1));
             if (index < Rows.Count && Rows[index] is PhotoRow old)
             {
                 if (old != row) Rows[index] = row;

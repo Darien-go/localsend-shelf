@@ -70,21 +70,18 @@ public sealed class TrayService : ITrayService
     {
         using var bitmap = new Bitmap(32, 32);
         using (var graphics = Graphics.FromImage(bitmap))
-        using (var tile = new GraphicsPath())
-        using (var fill = new LinearGradientBrush(new Rectangle(0, 0, 32, 32),
-                   Color.FromArgb(0, 180, 163), Color.FromArgb(0, 93, 194), 60f))
-        using (var stroke = new Pen(Color.White, 3) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round })
         {
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            tile.AddArc(1, 1, 14, 14, 180, 90);
-            tile.AddArc(17, 1, 14, 14, 270, 90);
-            tile.AddArc(17, 17, 14, 14, 0, 90);
-            tile.AddArc(1, 17, 14, 14, 90, 90);
-            tile.CloseFigure();
-            graphics.FillPath(fill, tile);
-            graphics.DrawLine(stroke, 16, 7, 16, 18);
-            graphics.DrawLines(stroke, new Point[] { new(11, 14), new(16, 19), new(21, 14) });
-            graphics.DrawLines(stroke, new Point[] { new(7, 20), new(7, 24), new(25, 24), new(25, 20) });
+            graphics.Clear(Color.Transparent);
+
+            using var bg = new SolidBrush(Color.FromArgb(255, 13, 148, 136));
+            graphics.FillEllipse(bg, 2, 2, 28, 28);
+
+            using var ring = new Pen(Color.White, 2.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            graphics.DrawArc(ring, 7, 7, 18, 18, 210, 260);
+
+            using var dot = new SolidBrush(Color.White);
+            graphics.FillEllipse(dot, 13, 13, 6, 6);
         }
 
         nint handle = bitmap.GetHicon();
