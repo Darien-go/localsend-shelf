@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Windows.Media.Imaging;
@@ -12,7 +13,28 @@ internal sealed record PersistedShelfEntry(
     long FileSizeBytes,
     DateTimeOffset ArrivedAt,
     bool IsPinned,
-    bool DismissedFromShelf = false);
+    bool DismissedFromShelf = false,
+    long FileLastWriteUtcTicks = 0,
+    string? FileIdentityKey = null)
+{
+    public static PersistedShelfEntry FromItem(ShelfItem item, bool dismissed) =>
+        new(item.OriginalPath, item.FileSizeBytes, item.ArrivedAt, item.IsPinned,
+            dismissed, item.FileLastWriteUtcTicks, item.FileIdentityKey);
+
+    public ShelfItem ToItem(string batchId) => new()
+    {
+        Id = Guid.NewGuid().ToString("N"),
+        BatchId = batchId,
+        OriginalPath = OriginalPath,
+        Extension = Path.GetExtension(OriginalPath).ToLowerInvariant(),
+        FileName = Path.GetFileName(OriginalPath),
+        ArrivedAt = ArrivedAt,
+        FileSizeBytes = FileSizeBytes,
+        IsPinned = IsPinned,
+        FileLastWriteUtcTicks = FileLastWriteUtcTicks,
+        FileIdentityKey = FileIdentityKey
+    };
+}
 
 // 2-column virtualized row for a compact, balanced bottom-right shelf.
 internal sealed record PhotoRow(PhotoViewModel Col0, PhotoViewModel? Col1);
@@ -30,19 +52,10 @@ internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPrope
     public void Refresh() => PropertyChanged?.Invoke(this, new(null));
 }
 
-internal sealed class PhotoViewModel(ShelfBatchViewModel batch, FileArrivedEventArgs file) : INotifyPropertyChanged
+internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEntry file) : INotifyPropertyChanged
 {
     public ShelfBatchViewModel Batch { get; } = batch;
-    public ShelfItem Item { get; private set; } = new()
-    {
-        Id = Guid.NewGuid().ToString("N"),
-        BatchId = batch.Id,
-        OriginalPath = file.FilePath,
-        Extension = Path.GetExtension(file.FilePath).ToLowerInvariant(),
-        FileName = Path.GetFileName(file.FilePath),
-        ArrivedAt = file.ArrivedAt,
-        FileSizeBytes = file.FileSizeBytes
-    };
+    public ShelfItem Item { get; private set; } = file.ToItem(batch.Id);
     public BitmapImage? Preview { get; private set; }
     public string Hint => Item.ErrorMessage ?? Item.OriginalPath;
     public string MetaText => $"{FormatSize(Item.FileSizeBytes)} · {FormatTime(Item.ArrivedAt.LocalDateTime)}";
@@ -108,16 +121,20 @@ internal sealed class ShelfSession
     public bool Contains(PhotoViewModel photo) =>
         _tracked.GetValueOrDefault(photo.Item.OriginalPath) == photo;
 
-    public List<PhotoViewModel> Add(List<FileArrivedEventArgs> files, int windowSeconds)
+    public List<PhotoViewModel> Add(IEnumerable<PersistedShelfEntry> files, int windowSeconds)
     {
         var added = new List<PhotoViewModel>();
         var changed = new HashSet<ShelfBatchViewModel>();
         foreach (var file in files.OrderBy(f => f.ArrivedAt))
         {
             bool pinned = false;
-            if (_tracked.TryGetValue(file.FilePath, out var previous))
+            if (_tracked.TryGetValue(file.OriginalPath, out var previous))
             {
-                if (previous.Item.ArrivedAt >= file.ArrivedAt) continue;
+                if (previous.Item.ArrivedAt >= file.ArrivedAt)
+                {
+                    if (file.IsPinned && !previous.Item.IsPinned) previous.TogglePin();
+                    continue;
+                }
                 pinned = previous.Item.IsPinned;
                 Remove([previous]);
             }
@@ -130,9 +147,9 @@ internal sealed class ShelfSession
             }
             if (file.ArrivedAt > batch.LastArrival) batch.LastArrival = file.ArrivedAt;
             var photo = new PhotoViewModel(batch, file);
-            if (pinned) photo.TogglePin();
+            if (pinned && !photo.Item.IsPinned) photo.TogglePin();
             batch.Photos.Add(photo);
-            _tracked.Add(file.FilePath, photo);
+            _tracked.Add(file.OriginalPath, photo);
             added.Add(photo);
             changed.Add(batch);
         }
@@ -164,12 +181,7 @@ internal sealed class ShelfSession
     {
         var list = _tracked.Values
             .OrderBy(p => p.Item.ArrivedAt)
-            .Select(p => new PersistedShelfEntry(
-                p.Item.OriginalPath,
-                p.Item.FileSizeBytes,
-                p.Item.ArrivedAt,
-                p.Item.IsPinned,
-                DismissedFromShelf: false))
+            .Select(p => PersistedShelfEntry.FromItem(p.Item, dismissed: false))
             .ToList();
 
         if (hiddenRecycleItems != null)
@@ -178,30 +190,11 @@ internal sealed class ShelfSession
             {
                 if (!_tracked.ContainsKey(item.OriginalPath))
                 {
-                    list.Add(new PersistedShelfEntry(
-                        item.OriginalPath,
-                        item.FileSizeBytes,
-                        item.ArrivedAt,
-                        item.IsPinned,
-                        DismissedFromShelf: true));
+                    list.Add(PersistedShelfEntry.FromItem(item, dismissed: true));
                 }
             }
         }
         return list;
-    }
-
-    public List<PhotoViewModel> Restore(IEnumerable<PersistedShelfEntry> entries, int windowSeconds)
-    {
-        var list = entries.OrderBy(e => e.ArrivedAt).ToList();
-        var pinnedPaths = new HashSet<string>(
-            list.Where(e => e.IsPinned).Select(e => e.OriginalPath),
-            StringComparer.OrdinalIgnoreCase);
-        var files = list.Select(e => new FileArrivedEventArgs(e.OriginalPath, e.FileSizeBytes, e.ArrivedAt)).ToList();
-        var added = Add(files, windowSeconds);
-        foreach (var photo in added)
-            if (pinnedPaths.Contains(photo.Item.OriginalPath) && !photo.Item.IsPinned)
-                photo.TogglePin();
-        return added;
     }
 
     public List<PhotoViewModel> FindExpiredForDismiss(TimeSpan maxAge, DateTimeOffset now) =>
@@ -209,33 +202,41 @@ internal sealed class ShelfSession
             .Where(p => !p.Item.IsPinned && (now - p.Item.ArrivedAt) >= maxAge)
             .ToList();
 
-    public static IReadOnlyList<PersistedShelfEntry> LoadSnapshotFile(string filePath)
+    public static IReadOnlyList<PersistedShelfEntry>? LoadSnapshotFile(string filePath)
     {
         try
         {
-            if (!File.Exists(filePath)) return [];
             using var stream = File.OpenRead(filePath);
-            return JsonSerializer.Deserialize<List<PersistedShelfEntry>>(stream) ?? [];
+            return JsonSerializer.Deserialize<List<PersistedShelfEntry>>(stream);
         }
-        catch
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return [];
         }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("读取架子记录失败：{0}", ex);
+            return null;
+        }
     }
 
-    public static void SaveSnapshotFile(string filePath, IReadOnlyList<PersistedShelfEntry> entries)
+    public static bool SaveSnapshotFile(string filePath, IReadOnlyList<PersistedShelfEntry> entries)
     {
+        string tmp = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             var dir = Path.GetDirectoryName(filePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            string tmp = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(entries));
             File.Move(tmp, filePath, overwrite: true);
+            return true;
         }
-        catch
+        catch (Exception ex)
         {
-            // Session persistence is best-effort and must never interrupt the shelf UI.
+            Trace.TraceWarning("保存架子记录失败：{0}", ex);
+            try { File.Delete(tmp); }
+            catch (Exception cleanup) { Trace.TraceWarning("清理临时记录失败：{0}", cleanup.Message); }
+            return false;
         }
     }
 

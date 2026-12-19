@@ -128,16 +128,13 @@ public partial class ShelfWindow : Window
     {
         if (_handle == 0 || !GetCursorPos(out var pt) || !GetWindowRect(_handle, out var rect))
             return false;
-        bool insideWindow = pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
-        if (insideWindow) return false;
+        bool Inside(NativeRect r) => pt.X >= r.Left && pt.X < r.Right && pt.Y >= r.Top && pt.Y < r.Bottom;
+        bool OnTaskbar(nint handle) => handle != 0 && GetWindowRect(handle, out var bounds) && Inside(bounds);
+        if (Inside(rect) || OnTaskbar(FindWindowW("Shell_TrayWnd", null))) return false;
 
-        // Only exclude clicks that land directly on the Windows taskbar itself (works even with a monitor below!).
-        nint taskbar = FindWindowW("Shell_TrayWnd", null);
-        if (taskbar != 0 && GetWindowRect(taskbar, out var tbRect))
-        {
-            bool onTaskbar = pt.X >= tbRect.Left && pt.X <= tbRect.Right && pt.Y >= tbRect.Top && pt.Y <= tbRect.Bottom;
-            if (onTaskbar) return false;
-        }
+        nint secondary = 0;
+        while ((secondary = FindWindowExW(0, secondary, "Shell_SecondaryTrayWnd", null)) != 0)
+            if (OnTaskbar(secondary)) return false;
         return true;
     }
 
@@ -158,8 +155,11 @@ public partial class ShelfWindow : Window
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetWindowRect(nint hWnd, out NativeRect lpRect);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern nint FindWindowW(string lpClassName, string? lpWindowName);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern nint FindWindowExW(nint parent, nint after, string className, string? windowName);
 
     private void MenuOpening(object sender, RoutedEventArgs e) => _menuOpen = true;
     private void MenuClosing(object sender, RoutedEventArgs e)
@@ -247,21 +247,28 @@ public partial class ShelfWindow : Window
         {
             var task = _shell.PrepareDrag(photos);
             if (await Task.WhenAny(task, Task.Delay(180)) != task) Notify("正在准备兼容图片，请保持按住…");
-            var (paths, missingCount) = await task;
+            var (paths, missingCount, failedCount) = await task;
             if (!IsVisible) return;
+            string issue = (missingCount, failedCount) switch
+            {
+                (0, 0) => "",
+                (_, 0) => $"{missingCount} 张原图已不在接收文件夹",
+                (0, _) => $"{failedCount} 张图片转换或准备失败",
+                _ => $"{missingCount} 张原图缺失，{failedCount} 张转换或准备失败"
+            };
             if (paths.Length == 0)
             {
-                Notify("原图已不在接收文件夹，无法拖出");
+                Notify(issue.Length == 0 ? "架子内容已变化，请重新选择" : $"{issue}，无法拖出");
                 return;
             }
             if (!IsMouseCaptured || Mouse.LeftButton != MouseButtonState.Pressed)
             {
-                Notify("图片已就绪，请再次拖动");
+                Notify(issue.Length == 0 ? "图片已就绪，请再次拖动" : $"{issue}，请重新拖动其余图片");
                 return;
             }
             ReleaseMouseCapture();
-            if (missingCount > 0)
-                Notify($"有 {missingCount} 张原图已不在原位置，已拖出其余 {paths.Length} 张");
+            if (issue.Length > 0)
+                Notify($"{issue}，仅拖出其余 {paths.Length} 张");
             else
                 Toast.Visibility = Visibility.Collapsed;
             _shell.StartDrag(paths);
