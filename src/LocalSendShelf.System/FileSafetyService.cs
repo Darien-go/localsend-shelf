@@ -5,6 +5,7 @@ using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Constants;
 using LocalSendShelf.Core.Models;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace LocalSendShelf.System;
 
@@ -24,7 +25,15 @@ public sealed class FileSafetyService : IFileSafetyService
     private static readonly Guid ClsidFileOperation = new("3ad05575-8857-4850-9277-11b85bdb8e09");
     private static readonly Guid IidIShellItem = new("43826d1e-e718-42ee-bc55-a1e261c37bfe");
 
+    public string? CaptureFileIdentity(string filePath)
+        => NormalizePath(filePath) is { } path ? ReadSnapshot(path)?.Identity : null;
+
     public Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default)
+        => RecycleAsync(filePath, null, ct);
+
+    internal sealed record AutoRecycleRequest(string Directory, ShelfItem Item);
+
+    private static Task<bool> RecycleAsync(string filePath, AutoRecycleRequest? request, CancellationToken ct)
     {
         if (ct.IsCancellationRequested)
             return Task.FromCanceled<bool>(ct);
@@ -35,7 +44,9 @@ public sealed class FileSafetyService : IFileSafetyService
             try
             {
                 ct.ThrowIfCancellationRequested();
-                tcs.TrySetResult(MoveToRecycleBinCore(filePath));
+                bool recycled = MoveToRecycleBinCore(filePath, request, ct);
+                if (!recycled) ct.ThrowIfCancellationRequested();
+                tcs.TrySetResult(recycled);
             }
             catch (OperationCanceledException)
             {
@@ -56,21 +67,15 @@ public sealed class FileSafetyService : IFileSafetyService
         return tcs.Task;
     }
 
-    private static bool MoveToRecycleBinCore(string filePath)
+    private static bool MoveToRecycleBinCore(string filePath, AutoRecycleRequest? request, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || filePath.IndexOfAny(['\0', '*', '?']) >= 0 ||
-            !Path.IsPathFullyQualified(filePath))
+        var path = NormalizePath(filePath);
+        if (path == null || Path.GetPathRoot(path) is not { Length: 3 } root ||
+            new DriveInfo(root).DriveType != DriveType.Fixed)
             return false;
 
-        var path = Path.GetFullPath(filePath);
-        var root = Path.GetPathRoot(path);
-        if (root is not { Length: 3 } || path.AsSpan(2).Contains(':') ||
-            new DriveInfo(root).DriveType != DriveType.Fixed || !File.Exists(path))
-            return false;
-
-        // Refuse reparse points / symbolic links on file or parent directory chain.
-        var fileInfo = new FileInfo(path);
-        if (fileInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) || HasReparsePointAncestor(fileInfo.Directory))
+        var sink = RecycleProgressSink.Prepare(path, request, ct);
+        if (sink == null)
             return false;
 
         var bin = new RecycleBinInfo { Size = Marshal.SizeOf<RecycleBinInfo>() };
@@ -95,17 +100,20 @@ public sealed class FileSafetyService : IFileSafetyService
             if (SHCreateItemFromParsingName(path, 0, ref iid, out shellItem) != 0 || shellItem == null)
                 return false;
 
-            if (fileOp.DeleteItem(shellItem, 0) != 0)
+            if (fileOp.Advise(sink, out uint cookie) != 0)
                 return false;
 
-            int hr = fileOp.PerformOperations();
-            if (hr != 0)
-                return false;
-
-            if (fileOp.GetAnyOperationsAborted(out bool aborted) != 0 || aborted)
-                return false;
-
-            return !File.Exists(path);
+            try
+            {
+                return fileOp.DeleteItem(shellItem, 0) == 0 &&
+                       fileOp.PerformOperations() == 0 &&
+                       fileOp.GetAnyOperationsAborted(out bool aborted) == 0 && !aborted &&
+                       sink.Recycled;
+            }
+            finally
+            {
+                fileOp.Unadvise(cookie);
+            }
         }
         finally
         {
@@ -125,44 +133,24 @@ public sealed class FileSafetyService : IFileSafetyService
 
         // Directory-bound authorization: strictly require an explicit authorized directory
         // so auto-detect fallback (e.g. Downloads) or switching folders can never silently recycle files.
-        string? rawAuthorized = !string.IsNullOrWhiteSpace(settings.AutoRecycleAuthorizedDirectory)
-            ? settings.AutoRecycleAuthorizedDirectory
-            : settings.WatchDirectory;
-        if (string.IsNullOrWhiteSpace(rawAuthorized))
+        if (NormalizePath(settings.AutoRecycleAuthorizedDirectory) is not { } directory ||
+            !IsSafeDirectory(directory))
             return 0;
 
-        string authorizedDir = NormalizeDirectory(rawAuthorized);
-        if (!Directory.Exists(authorizedDir) || HasReparsePointAncestor(new DirectoryInfo(authorizedDir)))
-            return 0;
-
+        var authorizedDir = Path.TrimEndingDirectorySeparator(directory);
         var now = DateTimeOffset.UtcNow;
         int count = 0;
 
-        foreach (var group in trackedItems.GroupBy(item => item.OriginalPath, StringComparer.OrdinalIgnoreCase))
+        foreach (var group in trackedItems.GroupBy(item => NormalizePath(item.OriginalPath), StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
-            if (group.Any(item => item.IsPinned || (now - item.ArrivedAt).TotalHours < settings.AutoRecycleAfterHours))
+            if (group.Key is not { } path ||
+                !string.Equals(Path.GetDirectoryName(path), authorizedDir, StringComparison.OrdinalIgnoreCase) ||
+                group.Any(item => item.IsPinned || (now - item.ArrivedAt).TotalHours < settings.AutoRecycleAfterHours))
                 continue;
 
-            var latest = group.OrderByDescending(i => i.ArrivedAt).First();
-            string fullPath;
-            try { fullPath = Path.GetFullPath(latest.OriginalPath); }
-            catch { continue; }
-
-            string? parent = Path.GetDirectoryName(fullPath);
-            if (parent == null || !string.Equals(NormalizeDirectory(parent), authorizedDir, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            // Re-verify file identity before recycling so a same-name replacement or edited file is never touched.
-            var info = new FileInfo(fullPath);
-            if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                continue;
-            if (latest.FileSizeBytes > 0 && info.Length != latest.FileSizeBytes)
-                continue;
-            if (info.LastWriteTimeUtc > latest.ArrivedAt.UtcDateTime.AddMinutes(2))
-                continue;
-
-            if (await MoveToRecycleBinAsync(fullPath, ct).ConfigureAwait(false))
+            var latest = group.MaxBy(item => item.ArrivedAt)!;
+            if (await RecycleAsync(path, new AutoRecycleRequest(authorizedDir, latest), ct).ConfigureAwait(false))
                 count++;
         }
 
@@ -195,17 +183,64 @@ public sealed class FileSafetyService : IFileSafetyService
             StartExplorer(Path.GetFullPath(directoryPath), select: false);
     }
 
-    private static string NormalizeDirectory(string path)
-        => Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-
-    private static bool HasReparsePointAncestor(DirectoryInfo? directory)
+    private static string? NormalizePath(string? path)
     {
-        for (var current = directory; current != null; current = current.Parent)
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) ||
+            path.IndexOfAny(['\0', '*', '?']) >= 0 || path.AsSpan(2).Contains(':') ||
+            path[1] != ':')
+            return null;
+
+        try { return Path.GetFullPath(path); }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { return null; }
+    }
+
+    private static bool IsSafeDirectory(string path)
+    {
+        for (var current = new DirectoryInfo(path); current != null; current = current.Parent)
         {
-            if (current.Exists && current.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                return true;
+            if (!current.Exists || current.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                return false;
         }
-        return false;
+        return true;
+    }
+
+    private readonly record struct FileSnapshot(string Identity, long Length, long WriteTicks);
+
+    // Read identity, size and timestamp from the same handle so they cannot describe different files.
+    private static FileSnapshot? ReadSnapshot(string path)
+    {
+        if (Path.GetDirectoryName(path) is not { } parent || !IsSafeDirectory(parent))
+            return null;
+
+        const uint GenericRead = 0x80000000;
+        const uint FileFlagOpenReparsePoint = 0x00200000;
+        using var handle = CreateFileW(path, GenericRead, FileShare.ReadWrite | FileShare.Delete,
+            0, FileMode.Open, FileFlagOpenReparsePoint, 0);
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info) ||
+            (info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            return null;
+
+        var identity = $"{info.VolumeSerialNumber:X8}:{info.FileIndexHigh:X8}:{info.FileIndexLow:X8}";
+        long length = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
+        long writeTime = ((long)info.LastWriteHigh << 32) | info.LastWriteLow;
+        if (writeTime < 0 || writeTime > DateTime.MaxValue.ToFileTimeUtc())
+            return null;
+        return new FileSnapshot(identity, length, DateTime.FromFileTimeUtc(writeTime).Ticks);
+    }
+
+    private static FileSnapshot? ValidateTarget(string path, AutoRecycleRequest? request)
+    {
+        if (request == null) return ReadSnapshot(path);
+        var item = request.Item;
+        if (!string.Equals(Path.GetDirectoryName(path), request.Directory, StringComparison.OrdinalIgnoreCase) ||
+            ReadSnapshot(path) is not { } file || file.Length != item.FileSizeBytes ||
+            (item.FileIdentityKey != null && file.Identity != item.FileIdentityKey))
+            return null;
+
+        bool matches = item.FileLastWriteUtcTicks != 0
+            ? file.WriteTicks == item.FileLastWriteUtcTicks
+            : file.WriteTicks <= item.ArrivedAt.UtcTicks + TimeSpan.TicksPerMinute * 2;
+        return matches ? file : null;
     }
 
     private static void StartExplorer(string path, bool select)
@@ -216,6 +251,26 @@ public sealed class FileSafetyService : IFileSafetyService
         start.ArgumentList.Add(path);
         using var process = Process.Start(start);
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleFileInformation
+    {
+        public FileAttributes Attributes;
+        public uint CreationLow, CreationHigh;
+        public uint LastAccessLow, LastAccessHigh;
+        public uint LastWriteLow, LastWriteHigh;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh, FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh, FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFileW(string name, uint access, FileShare share,
+        nint security, FileMode disposition, uint flags, nint template);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RecycleBinInfo
@@ -238,13 +293,103 @@ public sealed class FileSafetyService : IFileSafetyService
     [ComImport]
     [Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IShellItem
+    internal interface IShellItem
     {
         [PreserveSig] int BindToHandler(nint pbc, ref Guid bhid, ref Guid riid, out nint ppv);
         [PreserveSig] int GetParent(out IShellItem ppsi);
-        [PreserveSig] int GetDisplayName(uint sigdnName, out nint ppszName);
+        [PreserveSig] int GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string path);
         [PreserveSig] int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
         [PreserveSig] int Compare(IShellItem psi, uint hint, out int piOrder);
+    }
+
+    [ComVisible(true)]
+    [Guid("04b0f1a7-9490-44bc-96e1-4296a31252e2")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileOperationProgressSink
+    {
+        [PreserveSig] int StartOperations();
+        [PreserveSig] int FinishOperations(int result);
+        [PreserveSig] int PreRenameItem(uint flags, nint item, nint name);
+        [PreserveSig] int PostRenameItem(uint flags, nint item, nint name, int hr, nint created);
+        [PreserveSig] int PreMoveItem(uint flags, nint item, nint destination, nint name);
+        [PreserveSig] int PostMoveItem(uint flags, nint item, nint destination, nint name, int hr, nint created);
+        [PreserveSig] int PreCopyItem(uint flags, nint item, nint destination, nint name);
+        [PreserveSig] int PostCopyItem(uint flags, nint item, nint destination, nint name, int hr, nint created);
+        [PreserveSig] int PreDeleteItem(uint dwFlags, IShellItem psiItem);
+        [PreserveSig] int PostDeleteItem(uint dwFlags, IShellItem psiItem, int hrDelete, IShellItem? psiNewlyCreated);
+        [PreserveSig] int PreNewItem(uint flags, nint destination, nint name);
+        [PreserveSig] int PostNewItem(uint flags, nint destination, nint name, nint template, uint attributes, int hr, nint created);
+        [PreserveSig] int UpdateProgress(uint total, uint completed);
+        [PreserveSig] int ResetTimer();
+        [PreserveSig] int PauseTimer();
+        [PreserveSig] int ResumeTimer();
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    internal sealed class RecycleProgressSink : IFileOperationProgressSink
+    {
+        private const uint TsfDeleteRecycleIfPossible = 0x00000080;
+        private const uint SigdnFileSystemPath = 0x80058000;
+        private const int Abort = unchecked((int)0x80004004);
+        private readonly string _path;
+        private readonly AutoRecycleRequest? _request;
+        private readonly FileSnapshot _initial;
+        private readonly CancellationToken _ct;
+        private bool _approved;
+        public bool Recycled { get; private set; }
+
+        private RecycleProgressSink(string path, AutoRecycleRequest? request, FileSnapshot initial, CancellationToken ct)
+        {
+            _path = path;
+            _request = request;
+            _initial = initial;
+            _ct = ct;
+        }
+
+        internal static RecycleProgressSink? Prepare(string path, AutoRecycleRequest? request, CancellationToken ct)
+            => ValidateTarget(path, request) is { } initial ? new(path, request, initial, ct) : null;
+
+        public int PreDeleteItem(uint dwFlags, IShellItem psiItem)
+        {
+            _approved = false;
+            try
+            {
+                if (_ct.IsCancellationRequested || (dwFlags & TsfDeleteRecycleIfPossible) == 0 ||
+                    psiItem.GetDisplayName(SigdnFileSystemPath, out var actual) != 0 ||
+                    !string.Equals(actual, _path, StringComparison.OrdinalIgnoreCase) ||
+                    ValidateTarget(actual, _request) != _initial || _ct.IsCancellationRequested)
+                    return Abort;
+
+                _approved = true;
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("回收前核验失败：{0}", ex.Message);
+                return Abort;
+            }
+        }
+
+        public int PostDeleteItem(uint dwFlags, IShellItem psiItem, int hrDelete, IShellItem? psiNewlyCreated)
+        {
+            Recycled = _approved && hrDelete >= 0 && psiNewlyCreated != null;
+            return 0;
+        }
+
+        public int StartOperations() => 0;
+        public int FinishOperations(int result) => 0;
+        public int PreRenameItem(uint flags, nint item, nint name) => 0;
+        public int PostRenameItem(uint flags, nint item, nint name, int hr, nint created) => 0;
+        public int PreMoveItem(uint flags, nint item, nint destination, nint name) => 0;
+        public int PostMoveItem(uint flags, nint item, nint destination, nint name, int hr, nint created) => 0;
+        public int PreCopyItem(uint flags, nint item, nint destination, nint name) => 0;
+        public int PostCopyItem(uint flags, nint item, nint destination, nint name, int hr, nint created) => 0;
+        public int PreNewItem(uint flags, nint destination, nint name) => 0;
+        public int PostNewItem(uint flags, nint destination, nint name, nint template, uint attributes, int hr, nint created) => 0;
+        public int UpdateProgress(uint total, uint completed) => 0;
+        public int ResetTimer() => 0;
+        public int PauseTimer() => 0;
+        public int ResumeTimer() => 0;
     }
 
     [ComImport]
@@ -252,7 +397,7 @@ public sealed class FileSafetyService : IFileSafetyService
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IFileOperation
     {
-        [PreserveSig] int Advise(nint pfops, out uint pdwCookie);
+        [PreserveSig] int Advise(IFileOperationProgressSink pfops, out uint pdwCookie);
         [PreserveSig] int Unadvise(uint dwCookie);
         [PreserveSig] int SetOperationFlags(uint dwOperationFlags);
         [PreserveSig] int SetProgressMessage([MarshalAs(UnmanagedType.LPWStr)] string pszMessage);
