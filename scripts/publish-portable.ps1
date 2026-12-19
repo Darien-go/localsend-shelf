@@ -18,11 +18,19 @@ if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
 
 $selfContainedArg = if ($FrameworkDependent) { "false" } else { "true" }
+Write-Host "Restoring LocalSend Shelf v$Version ($Runtime)..." -ForegroundColor Cyan
+
+dotnet restore $appProj -r $Runtime --disable-parallel
+if ($LASTEXITCODE -ne 0) {
+    throw "dotnet restore failed with exit code $LASTEXITCODE"
+}
+
 Write-Host "Publishing LocalSend Shelf v$Version ($Runtime, self-contained=$selfContainedArg)..." -ForegroundColor Cyan
 
 dotnet publish $appProj `
     -c Release `
     -r $Runtime `
+    --no-restore `
     --self-contained $selfContainedArg `
     -p:Version=$Version `
     -p:DebugSymbols=false `
