@@ -1,4 +1,5 @@
 using System.Collections;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
@@ -21,6 +22,7 @@ public partial class ShelfWindow : Window
     private long _lastActive;
     private bool _menuOpen, _dragging, _pressed;
     private int _operations;
+    private int _toastSeq;
     private Point _origin;
     private PhotoViewModel[]? _candidate;
     internal bool IsPinned => KeepOpen.IsChecked == true;
@@ -33,8 +35,8 @@ public partial class ShelfWindow : Window
         Rows.ItemsSource = rows;
         _toastTimer.Tick += (_, _) =>
         {
-            Toast.Visibility = Visibility.Collapsed;
             _toastTimer.Stop();
+            DismissToast(animated: true);
         };
         _idle.Tick += CheckIdle;
         Closed += (_, _) => { _idle.Stop(); _toastTimer.Stop(); };
@@ -58,10 +60,13 @@ public partial class ShelfWindow : Window
         _integration.ShowNoActivate(_handle);
         if (SystemParameters.ClientAreaAnimation)
         {
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
             var offset = new TranslateTransform();
             PanelRoot.RenderTransform = offset;
-            offset.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14, 0,
-                TimeSpan.FromMilliseconds(165)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            offset.BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(160)) { EasingFunction = ease });
+            PanelRoot.BeginAnimation(OpacityProperty,
+                new DoubleAnimation(0.76, 1, TimeSpan.FromMilliseconds(150)) { EasingFunction = ease });
         }
         _pressed = IsAnyMouseButtonDown();
         _idle.Start();
@@ -72,7 +77,7 @@ public partial class ShelfWindow : Window
         if (!IsVisible) return;
         _idle.Stop();
         _toastTimer.Stop();
-        Toast.Visibility = Visibility.Collapsed;
+        DismissToast(animated: false);
         CancelCandidate();
         _integration.HideWindow(_handle);
         Hide();
@@ -82,20 +87,81 @@ public partial class ShelfWindow : Window
     {
         _timeoutSeconds = timeoutSeconds;
         CountLabel.Text = count.ToString();
+        CountBadge.Opacity = count == 0 ? 0.65 : 1.0;
         Empty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyTitle.Text = directory == null ? "请选择接收目录" : "等待接收照片";
         PathLabel.Text = directory == null ? "在设置中选择 LocalSend 接收文件夹" : $"正在监听  {directory}";
         PathLabel.ToolTip = directory;
         FolderButton.IsEnabled = directory != null;
+
+        FooterPathLabel.Text = directory == null ? "未选择接收目录" : CompactPath(directory);
+        FooterPathLabel.ToolTip = directory ?? "在设置中选择 LocalSend 接收文件夹";
+        FooterFolderButton.IsEnabled = directory != null;
+        WatchDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty,
+            directory == null ? "Warning" : "Success");
+    }
+
+    private static string CompactPath(string directory)
+    {
+        var trimmed = directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (trimmed.Length <= 32) return trimmed;
+        var name = Path.GetFileName(trimmed);
+        var parent = Path.GetDirectoryName(trimmed);
+        var parentName = string.IsNullOrEmpty(parent) ? null : Path.GetFileName(parent);
+        if (!string.IsNullOrEmpty(parentName) && !string.IsNullOrEmpty(name))
+            return $"…\\{parentName}\\{name}";
+        return string.IsNullOrEmpty(name) ? trimmed : $"…\\{name}";
     }
 
     internal void Notify(string message)
     {
         _lastActive = Environment.TickCount64;
+        int seq = ++_toastSeq;
         ToastText.Text = message;
         Toast.Visibility = Visibility.Visible;
+
+        if (SystemParameters.ClientAreaAnimation)
+        {
+            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            Toast.BeginAnimation(OpacityProperty,
+                new DoubleAnimation(1, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
+            ToastOffset.BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
+        }
+        else
+        {
+            Toast.BeginAnimation(OpacityProperty, null);
+            ToastOffset.BeginAnimation(TranslateTransform.YProperty, null);
+            Toast.Opacity = 1;
+            ToastOffset.Y = 0;
+        }
+
         _toastTimer.Stop();
-        _toastTimer.Start();
+        if (seq == _toastSeq) _toastTimer.Start();
+    }
+
+    private void DismissToast(bool animated)
+    {
+        int seq = ++_toastSeq;
+        if (!animated || !SystemParameters.ClientAreaAnimation || Toast.Visibility != Visibility.Visible)
+        {
+            Toast.BeginAnimation(OpacityProperty, null);
+            ToastOffset.BeginAnimation(TranslateTransform.YProperty, null);
+            Toast.Opacity = 0;
+            ToastOffset.Y = 8;
+            Toast.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease };
+        fade.Completed += (_, _) =>
+        {
+            if (seq == _toastSeq) Toast.Visibility = Visibility.Collapsed;
+        };
+        Toast.BeginAnimation(OpacityProperty, fade);
+        ToastOffset.BeginAnimation(TranslateTransform.YProperty,
+            new DoubleAnimation(6, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
     }
 
     private void CheckIdle(object? sender, EventArgs e)
@@ -209,7 +275,8 @@ public partial class ShelfWindow : Window
             }
             // Transfer capture to OLE only for the original uninterrupted press.
             ReleaseMouseCapture();
-            Toast.Visibility = Visibility.Collapsed;
+            _toastTimer.Stop();
+            DismissToast(animated: false);
             _shell.StartDrag(paths);
         }
         catch (OperationCanceledException) { }
