@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using ImageMagick;
 using Xunit;
 
@@ -13,11 +14,49 @@ public sealed class ImagePipelineServiceTests : IDisposable
     public void Dispose() => _sandbox.Delete(recursive: true);
 
     [Fact]
-    public async Task Thumbnail_HasFullResolutionMetadata_AndHitsDiskCacheAcrossInstances()
+    public async Task InvalidHeader_FailsDuringProbeForAllDecodePaths_WithoutCacheFiles()
     {
-        string path = CreateJpeg("large.JPG", 4032, 3024);
+        string path = Path.Combine(_sandbox.FullName, "forged.heic");
+        File.WriteAllBytes(path, [137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature without a header.
+
+        var thumbnail = await Assert.ThrowsAsync<InvalidDataException>(() => _service.GetOrCreateThumbnailAsync(path));
+        var conversion = await Assert.ThrowsAsync<InvalidDataException>(() => _service.EnsureCompatibleFileAsync(path));
+        var clipboard = await Assert.ThrowsAsync<InvalidDataException>(() => _service.RenderClipboardPngBytesAsync(path));
+
+        Assert.All(new[] { thumbnail, conversion, clipboard },
+            error => Assert.IsAssignableFrom<MagickException>(error.InnerException));
+        Assert.Empty(Directory.EnumerateFiles(Cache, "*", SearchOption.AllDirectories));
+    }
+
+    [Theory]
+    [InlineData(0, 16)]
+    [InlineData(16, 0)]
+    [InlineData(10_001, 10_000)]
+    [InlineData(25_001, 1)]
+    [InlineData(1, 25_001)]
+    public async Task Thumbnail_RejectsInvalidDimensionsBeforeJpegDownsampling(ushort width, ushort height)
+    {
+        string path = CreateJpeg("invalid.jpg", 16, 16);
+        byte[] jpeg = File.ReadAllBytes(path);
+        // Patch the baseline JPEG frame header without allocating the declared pixels.
+        int frame = jpeg.AsSpan().IndexOf(new byte[] { 0xff, 0xc0 });
+        Assert.True(frame >= 0);
+        BinaryPrimitives.WriteUInt16BigEndian(jpeg.AsSpan(frame + 5), height);
+        BinaryPrimitives.WriteUInt16BigEndian(jpeg.AsSpan(frame + 7), width);
+        File.WriteAllBytes(path, jpeg);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => _service.GetOrCreateThumbnailAsync(path, 16));
+        Assert.Empty(Directory.EnumerateFiles(Cache, "*", SearchOption.AllDirectories));
+    }
+
+    [Theory]
+    [InlineData(4032, 3024)]
+    [InlineData(8064, 6048)]
+    public async Task Thumbnail_HasFullResolutionMetadata_AndHitsDiskCacheAcrossInstances(int width, int height)
+    {
+        string path = CreateJpeg("large.JPG", (uint)width, (uint)height);
         var first = await _service.GetOrCreateThumbnailAsync(path);
-        Assert.Equal((4032, 3024), (first.OriginalWidth, first.OriginalHeight));
+        Assert.Equal((width, height), (first.OriginalWidth, first.OriginalHeight));
         Assert.False(first.UsedFallbackDecoder);
         Assert.Equal(Path.Combine(Cache, "thumbs"), Path.GetDirectoryName(first.ThumbnailPath));
         using var thumbnail = new MagickImage(first.ThumbnailPath);
@@ -125,10 +164,25 @@ public sealed class ImagePipelineServiceTests : IDisposable
         Assert.NotEqual(jpeg, await _service.EnsureCompatibleFileAsync(path));
     }
 
-    [Fact]
-    public async Task Heic_ProducesFullResolutionClipboardAndScaledThumbnail()
+    [Theory]
+    [InlineData("heic")]
+    [InlineData("jpg")]
+    [InlineData("png")]
+    [InlineData("webp")]
+    [InlineData("bmp")]
+    [InlineData("gif")]
+    public async Task StaticImage_ProducesFullResolutionClipboardAndScaledThumbnail(string extension)
     {
         string path = Path.Combine(AppContext.BaseDirectory, "coral.heic");
+        if (extension != "heic")
+        {
+            path = Path.Combine(_sandbox.FullName, $"static.{extension}");
+            using var source = new MagickImage(MagickColors.Coral, 128, 64);
+            source.Write(path);
+        }
+
+        var header = new MagickImageInfo(path);
+        Assert.Equal((128u, 64u), (header.Width, header.Height));
         var result = await _service.GetOrCreateThumbnailAsync(path, 64);
         Assert.Equal((128, 64), (result.OriginalWidth, result.OriginalHeight));
         using var thumbnail = new MagickImage(result.ThumbnailPath);
