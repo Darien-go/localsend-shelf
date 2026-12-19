@@ -1,7 +1,9 @@
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using ImageMagick;
-using ImageMagick.Formats;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Constants;
 using LocalSendShelf.Core.Models;
@@ -11,28 +13,24 @@ namespace LocalSendShelf.Image;
 public sealed class ImagePipelineService : IImagePipelineService
 {
     private const int ThumbnailQuality = 82;
-    private const uint MaxDecodeEdge = 25_000;
-    private const uint MaxDecodePixels = 100_000_000;
     private static readonly SemaphoreSlim DecodeSlots = new(Math.Min(4, Math.Max(2, Environment.ProcessorCount / 2)));
     private readonly string _cacheRootDirectory;
-
-    static ImagePipelineService()
-    {
-        // These limits are process-wide. Preserve any stricter host settings.
-        ResourceLimits.Width = Math.Min(ResourceLimits.Width, MaxDecodeEdge);
-        ResourceLimits.Height = Math.Min(ResourceLimits.Height, MaxDecodeEdge);
-        ResourceLimits.Area = Math.Min(ResourceLimits.Area, MaxDecodePixels);
-        ResourceLimits.Memory = Math.Min(ResourceLimits.Memory, 1u << 30); // 1 GiB of pixel cache
-    }
+    private readonly bool _forceHeicFallbackDecoder;
 
     public ImagePipelineService()
-        : this(AppConstants.GetDefaultCacheDirectory())
+        : this(AppConstants.GetDefaultCacheDirectory(), forceHeicFallbackDecoder: false)
     {
     }
 
     public ImagePipelineService(string cacheRootDirectory)
+        : this(cacheRootDirectory, forceHeicFallbackDecoder: false)
+    {
+    }
+
+    internal ImagePipelineService(string cacheRootDirectory, bool forceHeicFallbackDecoder)
     {
         _cacheRootDirectory = Path.GetFullPath(cacheRootDirectory);
+        _forceHeicFallbackDecoder = forceHeicFallbackDecoder;
     }
 
     public Task<ThumbnailResult> GetOrCreateThumbnailAsync(
@@ -51,15 +49,13 @@ public sealed class ImagePipelineService : IImagePipelineService
                 if (ReadThumbnail(path) is { } hit)
                     return Task.FromResult(hit);
 
-                return DecodeAsync(source, maxPixelSize, (image, width, height) =>
+                return DecodeAsync(source, maxPixelSize, PixelFormats.Bgr24, (bitmap, width, height, usedFallback) =>
                 {
-                    if (image.Width > maxPixelSize || image.Height > maxPixelSize)
-                        image.Resize((uint)maxPixelSize, (uint)maxPixelSize);
-
-                    // Keep the original dimensions in the same atomic file as the thumbnail.
-                    image.Comment = FormattableString.Invariant($"{width}x{height}");
-                    CacheFiles.WriteJpeg(image, path, ThumbnailQuality, token);
-                    return new ThumbnailResult(path, width, height, false);
+                    // Keep the original display dimensions in the same atomic JPEG file via a COM (0xFF 0xFE) segment.
+                    string comment = FormattableString.Invariant($"{width}x{height}");
+                    byte[] jpegBytes = WicImageCodec.EncodeJpeg(bitmap, ThumbnailQuality, comment);
+                    CacheFiles.WriteBytes(jpegBytes, path, token);
+                    return new ThumbnailResult(path, width, height, usedFallback);
                 }, token);
             }, ct);
         }, ct);
@@ -86,9 +82,10 @@ public sealed class ImagePipelineService : IImagePipelineService
                 if (CacheFiles.TryTouch(path))
                     return Task.FromResult(path);
 
-                return DecodeAsync(source, null, (image, _, _) =>
+                return DecodeAsync(source, null, PixelFormats.Bgr24, (bitmap, _, _, _) =>
                 {
-                    CacheFiles.WriteJpeg(image, path, quality, token);
+                    byte[] jpegBytes = WicImageCodec.EncodeJpeg(bitmap, quality);
+                    CacheFiles.WriteBytes(jpegBytes, path, token);
                     return path;
                 }, token);
             }, ct);
@@ -97,8 +94,8 @@ public sealed class ImagePipelineService : IImagePipelineService
     public Task<byte[]> RenderClipboardPngBytesAsync(
         string originalPath,
         CancellationToken ct = default)
-        => Task.Run(() => DecodeAsync(GetSource(originalPath), null,
-            (image, _, _) => image.ToByteArray(MagickFormat.Png), ct), ct);
+        => Task.Run(() => DecodeAsync(GetSource(originalPath), null, PixelFormats.Bgra32,
+            (bitmap, _, _, _) => WicImageCodec.EncodePng(bitmap), ct), ct);
 
     public Task PurgeExpiredCacheAsync(
         long maxBytes,
@@ -126,63 +123,62 @@ public sealed class ImagePipelineService : IImagePipelineService
         if (!CacheFiles.TryTouch(path))
             return null;
 
-        try
-        {
-            using var header = new MagickImage();
-            header.Ping(path);
-            if (header.Comment?.Split('x') is [var w, var h] &&
-                int.TryParse(w, out int width) && width > 0 &&
-                int.TryParse(h, out int height) && height > 0)
-                return new ThumbnailResult(path, width, height, false);
-        }
-        catch (Exception ex) when (ex is MagickException or FileNotFoundException)
-        {
-            // A damaged or concurrently evicted entry can be regenerated from the original.
-        }
+        if (JpegMetadataCodec.TryReadDimensions(path, out int width, out int height))
+            return new ThumbnailResult(path, width, height, false);
+
         return null;
     }
 
-    private static async Task<T> DecodeAsync<T>(FileInfo source, int? size,
-        Func<MagickImage, int, int, T> render, CancellationToken ct)
+    private async Task<T> DecodeAsync<T>(
+        FileInfo source,
+        int? maxPixelSize,
+        PixelFormat targetFormat,
+        Func<BitmapSource, int, int, bool, T> render,
+        CancellationToken ct)
     {
         await DecodeSlots.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             ct.ThrowIfCancellationRequested();
             using var input = source.OpenRead();
-            var settings = new MagickReadSettings { FrameCount = 1 };
-            MagickImageInfo original;
-            try
+            bool isHeic = AppConstants.IsHeicFile(source.FullName);
+            bool isJpeg = source.Extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+                       || source.Extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase);
+
+            BitmapSource bitmap;
+            int width;
+            int height;
+            bool usedFallback;
+
+            if (isHeic && _forceHeicFallbackDecoder)
             {
-                original = new MagickImageInfo(input, settings);
+                (bitmap, width, height) = HeicFallbackDecoder.Decode(input, maxPixelSize, targetFormat, ct);
+                usedFallback = true;
             }
-            catch (MagickException ex)
+            else
             {
-                throw new InvalidDataException("Cannot read image dimensions from the header.", ex);
+                try
+                {
+                    (bitmap, width, height) = WicImageCodec.Decode(input, isHeic, isJpeg, maxPixelSize, targetFormat, ct);
+                    usedFallback = false;
+                }
+                catch (Exception ex) when (IsWicDecodeFailure(ex))
+                {
+                    if (isHeic)
+                    {
+                        // Windows WIC could not decode HEIC/HEIF (e.g. missing Store HEIF/HEVC extension): fall back to Openize.HEIC.
+                        (bitmap, width, height) = HeicFallbackDecoder.Decode(input, maxPixelSize, targetFormat, ct);
+                        usedFallback = true;
+                    }
+                    else
+                    {
+                        throw new InvalidDataException("Cannot decode image.", ex);
+                    }
+                }
             }
 
-            // Area only controls cache placement. Enforce the pixel budget before JPEG downsampling.
-            ValidateDimensions(original.Width, original.Height);
             ct.ThrowIfCancellationRequested();
-            input.Position = 0;
-            if (size is int edge && source.Extension.ToLowerInvariant() is ".jpg" or ".jpeg")
-            {
-                settings.Defines = new JpegReadDefines { Size = new MagickGeometry((uint)edge, (uint)edge) };
-            }
-
-            using var image = new MagickImage(input, settings);
-            ct.ThrowIfCancellationRequested();
-            ValidateDimensions(image.Width, image.Height);
-            int width = (int)original.Width;
-            int height = (int)original.Height;
-            if (image.Orientation is OrientationType.LeftTop or OrientationType.RightTop
-                or OrientationType.RightBottom or OrientationType.LeftBottom)
-                (width, height) = (height, width);
-
-            image.AutoOrient();
-            NormalizeColor(image);
-            ct.ThrowIfCancellationRequested();
-            return render(image, width, height);
+            return render(bitmap, width, height, usedFallback);
         }
         finally
         {
@@ -190,27 +186,6 @@ public sealed class ImagePipelineService : IImagePipelineService
         }
     }
 
-    private static void ValidateDimensions(uint width, uint height)
-    {
-        if (width == 0 || height == 0 || width > MaxDecodeEdge || height > MaxDecodeEdge ||
-            (long)width * height > MaxDecodePixels)
-            throw new InvalidDataException($"Image dimensions outside decode limits ({width}x{height}).");
-    }
-
-    private static void NormalizeColor(MagickImage image)
-    {
-        try
-        {
-            image.TransformColorSpace(ColorProfiles.SRGB);
-        }
-        catch (MagickException)
-        {
-            // A malformed ICC profile cannot guide the conversion. Use the pixel colorspace.
-            image.RemoveProfile("icc");
-        }
-
-        image.ColorSpace = ColorSpace.sRGB;
-        image.Strip();
-        image.SetProfile(ColorProfiles.SRGB);
-    }
+    private static bool IsWicDecodeFailure(Exception ex)
+        => ex is FileFormatException or NotSupportedException or COMException or ArgumentException;
 }

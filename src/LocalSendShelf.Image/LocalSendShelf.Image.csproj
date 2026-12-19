@@ -1,12 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="LocalSendShelf.Image.Tests" />
     <ProjectReference Include="..\LocalSendShelf.Core\LocalSendShelf.Core.csproj" />
-    <PackageReference Include="Magick.NET-Q8-x64" Version="14.17.2" />
+    <PackageReference Include="Openize.HEIC" Version="26.9.0" />
   </ItemGroup>
 </Project>
