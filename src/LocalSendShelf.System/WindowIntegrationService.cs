@@ -12,6 +12,7 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
     private const int WmMouseActivate = 0x0021, MaNoActivate = 3;
     private const int SwHide = 0, SwShowNoActivate = 4;
     private const uint SwpNoSize = 1, SwpNoMove = 2, SwpNoActivate = 0x10, SwpShowWindow = 0x40;
+    private const uint MonitorDefaultToPrimary = 1, MdtEffectiveDpi = 0, DefaultDpi = 96;
     private static readonly nint HwndTopmost = -1;
     private static readonly HwndSourceHook MouseHook = PreventActivation;
 
@@ -64,32 +65,192 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
     public (double Left, double Top) ComputeBottomRightAnchor(
         nint hwnd, double windowWidthDip, double windowHeightDip, double marginDip = 12)
     {
-        // (0,0) belongs to the primary display, even when the HWND is on a different monitor.
-        const uint monitorDefaultToPrimary = 1, effectiveDpi = 0;
-        nint primary = MonitorFromPoint(Point.Empty, monitorDefaultToPrimary);
+        nint targetMonitor = ResolveTrayMonitor();
         var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
-        if (!GetMonitorInfoW(primary, ref info))
+        if (!GetMonitorInfoW(targetMonitor, ref info))
         {
             var work = global::System.Windows.SystemParameters.WorkArea;
             return (work.Right - windowWidthDip - marginDip, work.Bottom - windowHeightDip - marginDip);
         }
 
-        if (GetDpiForMonitor(primary, effectiveDpi, out uint dpiX, out uint dpiY) != 0 || dpiX == 0 || dpiY == 0)
+        var (dpiX, dpiY) = ResolveMonitorDpi(targetMonitor, hwnd);
+        uint windowDpi = ResolveWindowDpi(hwnd);
+        return ComputeBottomRightAnchorDip(
+            info.Work, dpiX, dpiY, windowDpi, windowWidthDip, windowHeightDip, marginDip);
+    }
+
+    public void PositionBottomRightAndShowNoActivate(
+        nint hwnd, double windowWidthDip, double windowHeightDip, double marginDip = 12)
+    {
+        if (hwnd == 0)
+            return;
+
+        nint targetMonitor = ResolveTrayMonitor();
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfoW(targetMonitor, ref info))
         {
-            var dpi = GetDpiForWindow(hwnd);
-            dpiX = dpiY = dpi == 0 ? 96u : dpi;
+            ShowNoActivate(hwnd);
+            return;
         }
-        return (info.Work.Right * 96d / dpiX - windowWidthDip - marginDip,
-                info.Work.Bottom * 96d / dpiY - windowHeightDip - marginDip);
+
+        uint initialWindowDpi = GetDpiForWindow(hwnd);
+        var (dpiX, dpiY) = ResolveMonitorDpi(targetMonitor, hwnd);
+        var (x, y, widthPx, heightPx) = ComputePhysicalBottomRightRect(
+            info.Work, dpiX, dpiY, windowWidthDip, windowHeightDip, marginDip);
+
+        // Pass 1: move onto the target monitor and show without activating.
+        // Crossing a DPI boundary may synchronously deliver WM_DPICHANGED.
+        SetWindowPos(hwnd, HwndTopmost, x, y, widthPx, heightPx, SwpNoActivate | SwpShowWindow);
+        ShowWindow(hwnd, SwShowNoActivate);
+
+        // Pass 2: verify actual bounds and DPI after transition; re-lock if WM_DPICHANGED
+        // or initial show shifted/resized the window.
+        uint postShowWindowDpi = GetDpiForWindow(hwnd);
+        if (postShowWindowDpi != initialWindowDpi && GetMonitorInfoW(targetMonitor, ref info))
+        {
+            (dpiX, dpiY) = ResolveMonitorDpi(targetMonitor, hwnd);
+            (x, y, widthPx, heightPx) = ComputePhysicalBottomRightRect(
+                info.Work, dpiX, dpiY, windowWidthDip, windowHeightDip, marginDip);
+        }
+
+        if (!GetWindowRect(hwnd, out Rect actual) ||
+            actual.Left != x ||
+            actual.Top != y ||
+            actual.Width != widthPx ||
+            actual.Height != heightPx)
+        {
+            SetWindowPos(hwnd, HwndTopmost, x, y, widthPx, heightPx, SwpNoActivate);
+        }
+    }
+
+    internal static (int Left, int Top, int Width, int Height) ComputePhysicalBottomRightRect(
+        Rect workArea,
+        uint targetDpi,
+        double windowWidthDip,
+        double windowHeightDip,
+        double marginDip) =>
+        ComputePhysicalBottomRightRect(workArea, targetDpi, targetDpi, windowWidthDip, windowHeightDip, marginDip);
+
+    internal static (int Left, int Top, int Width, int Height) ComputePhysicalBottomRightRect(
+        Rect workArea,
+        uint targetDpiX,
+        uint targetDpiY,
+        double windowWidthDip,
+        double windowHeightDip,
+        double marginDip)
+    {
+        uint dpiX = targetDpiX > 0 ? targetDpiX : DefaultDpi;
+        uint dpiY = targetDpiY > 0 ? targetDpiY : DefaultDpi;
+
+        double safeWidthDip = double.IsFinite(windowWidthDip) && windowWidthDip > 0 ? windowWidthDip : 1;
+        double safeHeightDip = double.IsFinite(windowHeightDip) && windowHeightDip > 0 ? windowHeightDip : 1;
+        double safeMarginDip = double.IsFinite(marginDip) ? marginDip : 0;
+
+        int widthPx = Math.Max(1, (int)Math.Round(safeWidthDip * dpiX / 96.0));
+        int heightPx = Math.Max(1, (int)Math.Round(safeHeightDip * dpiY / 96.0));
+        int marginXPx = (int)Math.Round(safeMarginDip * dpiX / 96.0);
+        int marginYPx = (int)Math.Round(safeMarginDip * dpiY / 96.0);
+
+        int x = workArea.Right - widthPx - marginXPx;
+        int y = workArea.Bottom - heightPx - marginYPx;
+
+        x = Math.Clamp(x, workArea.Left, Math.Max(workArea.Left, workArea.Right - widthPx));
+        y = Math.Clamp(y, workArea.Top, Math.Max(workArea.Top, workArea.Bottom - heightPx));
+
+        return (x, y, widthPx, heightPx);
+    }
+
+    internal static (double Left, double Top) ComputeBottomRightAnchorDip(
+        Rect workArea,
+        uint targetDpi,
+        uint windowDpi,
+        double windowWidthDip,
+        double windowHeightDip,
+        double marginDip) =>
+        ComputeBottomRightAnchorDip(workArea, targetDpi, targetDpi, windowDpi, windowWidthDip, windowHeightDip, marginDip);
+
+    internal static (double Left, double Top) ComputeBottomRightAnchorDip(
+        Rect workArea,
+        uint targetDpiX,
+        uint targetDpiY,
+        uint windowDpi,
+        double windowWidthDip,
+        double windowHeightDip,
+        double marginDip)
+    {
+        uint safeTargetDpiX = targetDpiX > 0 ? targetDpiX : DefaultDpi;
+        uint safeTargetDpiY = targetDpiY > 0 ? targetDpiY : DefaultDpi;
+        uint safeWindowDpi = windowDpi > 0 ? windowDpi : DefaultDpi;
+
+        double safeWidthDip = double.IsFinite(windowWidthDip) && windowWidthDip > 0 ? windowWidthDip : 1;
+        double safeHeightDip = double.IsFinite(windowHeightDip) && windowHeightDip > 0 ? windowHeightDip : 1;
+        double safeMarginDip = double.IsFinite(marginDip) ? marginDip : 0;
+
+        double widthPx = safeWidthDip * safeTargetDpiX / 96.0;
+        double heightPx = safeHeightDip * safeTargetDpiY / 96.0;
+        double marginXPx = safeMarginDip * safeTargetDpiX / 96.0;
+        double marginYPx = safeMarginDip * safeTargetDpiY / 96.0;
+
+        double xPx = Math.Clamp(
+            workArea.Right - widthPx - marginXPx,
+            workArea.Left,
+            Math.Max(workArea.Left, workArea.Right - widthPx));
+        double yPx = Math.Clamp(
+            workArea.Bottom - heightPx - marginYPx,
+            workArea.Top,
+            Math.Max(workArea.Top, workArea.Bottom - heightPx));
+
+        return (xPx * 96.0 / safeWindowDpi, yPx * 96.0 / safeWindowDpi);
+    }
+
+    private static nint ResolveTrayMonitor()
+    {
+        nint trayHwnd = FindWindowW("Shell_TrayWnd", null);
+        if (trayHwnd != 0)
+        {
+            nint trayMonitor = MonitorFromWindow(trayHwnd, MonitorDefaultToPrimary);
+            if (trayMonitor != 0)
+                return trayMonitor;
+        }
+
+        return MonitorFromPoint(Point.Empty, MonitorDefaultToPrimary);
+    }
+
+    private static (uint DpiX, uint DpiY) ResolveMonitorDpi(nint monitor, nint fallbackHwnd)
+    {
+        if (monitor != 0 &&
+            GetDpiForMonitor(monitor, MdtEffectiveDpi, out uint dpiX, out uint dpiY) == 0 &&
+            dpiX > 0 && dpiY > 0)
+        {
+            return (dpiX, dpiY);
+        }
+
+        uint fallback = ResolveWindowDpi(fallbackHwnd);
+        return (fallback, fallback);
+    }
+
+    private static uint ResolveWindowDpi(nint hwnd)
+    {
+        if (hwnd != 0)
+        {
+            uint windowDpi = GetDpiForWindow(hwnd);
+            if (windowDpi > 0)
+                return windowDpi;
+        }
+
+        uint systemDpi = GetDpiForSystem();
+        return systemDpi > 0 ? systemDpi : DefaultDpi;
     }
 
     public bool IsFullscreenAppActive() =>
         SHQueryUserNotificationState(out int state) == 0 && state is 2 or 3 or 4;
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Rect
+    internal struct Rect
     {
         public int Left, Top, Right, Bottom;
+        public readonly int Width => Right - Left;
+        public readonly int Height => Bottom - Top;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -108,14 +269,22 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
     private static extern bool SetWindowPos(nint hwnd, nint insertAfter, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(nint hwnd, int command);
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint hwnd, out Rect rect);
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern nint FindWindowW(string? className, string? windowName);
+    [DllImport("user32.dll")]
+    private static extern nint MonitorFromWindow(nint hwnd, uint flags);
     [DllImport("user32.dll")]
     private static extern nint MonitorFromPoint(Point point, uint flags);
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool GetMonitorInfoW(nint monitor, ref MonitorInfo info);
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(nint hwnd);
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
     [DllImport("shcore.dll")]
     private static extern int GetDpiForMonitor(nint monitor, uint dpiType, out uint dpiX, out uint dpiY);
     [DllImport("shell32.dll")]
