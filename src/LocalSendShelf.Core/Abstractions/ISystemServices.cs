@@ -51,6 +51,17 @@ public interface IWindowIntegrationService
         double windowHeightDip,
         double marginDip = 12);
 
+    /// <summary>
+    /// Position the shelf window at the bottom-right work area of the tray monitor using exact physical pixels
+    /// (immune to Per-Monitor mixed-DPI WPF Left/Top scaling drift) and show it without stealing focus.
+    /// </summary>
+    void PositionBottomRightAndShowNoActivate(
+        nint hwnd,
+        double windowWidthDip,
+        double windowHeightDip,
+        double marginDip = 12)
+        => ShowNoActivate(hwnd);
+
     /// <summary>Detect whether the foreground app is running in fullscreen/presentation/D3D exclusive mode.</summary>
     bool IsFullscreenAppActive();
 }
