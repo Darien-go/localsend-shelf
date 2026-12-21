@@ -20,6 +20,7 @@ public partial class ShelfWindow : Window
     private int _timeoutSeconds;
     private long _lastActive;
     private bool _menuOpen, _dragging, _pressed;
+    private bool _repositioning, _repositionScheduled;
     private int _operations;
     private Point _origin;
     private PhotoViewModel[]? _candidate;
@@ -49,13 +50,24 @@ public partial class ShelfWindow : Window
         WindowTheme.Attach(this, _integration);
     }
 
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        if (!IsVisible || _handle == 0 || _repositioning) return;
+        RepositionAndShowNoActivate();
+        ScheduleRepositionAfterLayout();
+    }
+
     internal void Present()
     {
         _lastActive = Environment.TickCount64;
         if (IsVisible) return;
+        if (_handle == 0)
+            _handle = new WindowInteropHelper(this).EnsureHandle();
         (Left, Top) = _integration.ComputeBottomRightAnchor(_handle, Width, Height);
         Show();
-        _integration.ShowNoActivate(_handle);
+        RepositionAndShowNoActivate();
+        ScheduleRepositionAfterLayout();
         if (SystemParameters.ClientAreaAnimation)
         {
             var offset = new TranslateTransform();
@@ -65,6 +77,32 @@ public partial class ShelfWindow : Window
         }
         _pressed = IsAnyMouseButtonDown();
         _idle.Start();
+    }
+
+    private void RepositionAndShowNoActivate()
+    {
+        if (_handle == 0 || _repositioning) return;
+        _repositioning = true;
+        try
+        {
+            _integration.PositionBottomRightAndShowNoActivate(_handle, Width, Height);
+        }
+        finally
+        {
+            _repositioning = false;
+        }
+    }
+
+    private void ScheduleRepositionAfterLayout()
+    {
+        if (_repositionScheduled) return;
+        _repositionScheduled = true;
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            _repositionScheduled = false;
+            if (IsVisible && _handle != 0)
+                RepositionAndShowNoActivate();
+        }));
     }
 
     internal void Collapse()
