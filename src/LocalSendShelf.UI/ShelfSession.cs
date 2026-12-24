@@ -111,6 +111,19 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
     }
 }
 
+internal enum SnapshotLoadStatus
+{
+    Missing,
+    Loaded,
+    Corrupt,
+    IoError
+}
+
+internal sealed record SnapshotLoadResult(
+    SnapshotLoadStatus Status,
+    IReadOnlyList<PersistedShelfEntry> Entries,
+    Exception? Error = null);
+
 internal sealed class ShelfSession
 {
     private readonly Dictionary<string, PhotoViewModel> _tracked = new(StringComparer.OrdinalIgnoreCase);
@@ -209,20 +222,59 @@ internal sealed class ShelfSession
             .Where(p => !p.Item.IsPinned && (now - p.Item.ArrivedAt) >= maxAge)
             .ToList();
 
-    public static IReadOnlyList<PersistedShelfEntry>? LoadSnapshotFile(string filePath)
+    public static SnapshotLoadResult LoadSnapshotFile(string filePath)
     {
         try
         {
-            using var stream = File.OpenRead(filePath);
-            return JsonSerializer.Deserialize<List<PersistedShelfEntry>>(stream);
+            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (stream.Length == 0)
+            {
+                Trace.TraceWarning("架子记录文件为空，将自动重置：{0}", filePath);
+                return new(SnapshotLoadStatus.Corrupt, []);
+            }
+
+            var entries = JsonSerializer.Deserialize<List<PersistedShelfEntry>>(stream);
+            if (entries == null)
+            {
+                Trace.TraceWarning("架子记录反序列化为空，将自动重置：{0}", filePath);
+                return new(SnapshotLoadStatus.Corrupt, []);
+            }
+
+            return new(SnapshotLoadStatus.Loaded, entries);
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            return [];
+            return new(SnapshotLoadStatus.Missing, []);
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        {
+            Trace.TraceWarning("架子记录格式损坏，将自动重置：{0}", ex);
+            return new(SnapshotLoadStatus.Corrupt, [], ex);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.TraceWarning("读取架子记录时发生临时 IO 错误：{0}", ex);
+            return new(SnapshotLoadStatus.IoError, [], ex);
         }
         catch (Exception ex)
         {
             Trace.TraceWarning("读取架子记录失败：{0}", ex);
+            return new(SnapshotLoadStatus.IoError, [], ex);
+        }
+    }
+
+    public static string? BackupCorruptSnapshotFile(string filePath)
+    {
+        try
+        {
+            if (!File.Exists(filePath)) return null;
+            string backupPath = $"{filePath}.corrupt.{DateTime.Now:yyyyMMddHHmmss}";
+            File.Move(filePath, backupPath, overwrite: true);
+            return backupPath;
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("备份损坏的架子记录失败：{0}", ex);
             return null;
         }
     }
@@ -234,7 +286,18 @@ internal sealed class ShelfSession
         {
             var dir = Path.GetDirectoryName(filePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(tmp, JsonSerializer.Serialize(entries));
+            byte[] utf8Bytes = JsonSerializer.SerializeToUtf8Bytes(entries);
+            using (var stream = new FileStream(
+                tmp,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                4096,
+                FileOptions.WriteThrough))
+            {
+                stream.Write(utf8Bytes, 0, utf8Bytes.Length);
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(tmp, filePath, overwrite: true);
             return true;
         }

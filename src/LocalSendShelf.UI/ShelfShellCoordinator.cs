@@ -52,14 +52,20 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private readonly ShelfSession _session = new();
     private readonly Channel<FileArrivedEventArgs> _arrivals = Channel.CreateBounded<FileArrivedEventArgs>(256);
     private readonly Channel<PhotoViewModel> _jobs = Channel.CreateBounded<PhotoViewModel>(128);
-    private readonly Channel<PhotoViewModel> _warmups = Channel.CreateBounded<PhotoViewModel>(128);
+    private readonly Channel<PhotoViewModel> _warmups = Channel.CreateBounded<PhotoViewModel>(
+        new BoundedChannelOptions(128)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
     private readonly Channel<Action> _updates = Channel.CreateBounded<Action>(64);
     private readonly int _parallelism = Math.Min(4, Math.Max(2, Environment.ProcessorCount / 2));
     private readonly SemaphoreSlim _conversions = new(2);
     private readonly Dictionary<string, ShelfItem> _hiddenRecycleItems = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _sessionFilePath = AppConstants.GetDefaultSessionFilePath();
     private readonly object _sessionWriteLock = new();
+    private const long TrayToggleDebounceMs = 180;
     private long _sessionVersion;
+    private long _lastAutoCollapseTick;
     private bool _sessionLoadedForActiveDirectory;
     private CancellationTokenSource? _sweep;
     private volatile AppSettings _settings = new();
@@ -107,20 +113,58 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private void RestorePersistedSession()
     {
         _sessionLoadedForActiveDirectory = false;
-        if (string.IsNullOrWhiteSpace(_directory)) return;
-        var saved = ShelfSession.LoadSnapshotFile(_sessionFilePath);
-        if (saved == null) return;
+        TryRecoverSessionForActiveDirectory(out _, clearHiddenBeforeLoad: true);
+    }
 
+    private bool TryRecoverSessionForActiveDirectory(out bool ioLocked, bool clearHiddenBeforeLoad = false)
+    {
+        ioLocked = false;
+        if (string.IsNullOrWhiteSpace(_directory)) return false;
+        if (_sessionLoadedForActiveDirectory) return true;
+
+        var load = ShelfSession.LoadSnapshotFile(_sessionFilePath);
+        switch (load.Status)
+        {
+            case SnapshotLoadStatus.Missing:
+                if (clearHiddenBeforeLoad) _hiddenRecycleItems.Clear();
+                _sessionLoadedForActiveDirectory = true;
+                return true;
+
+            case SnapshotLoadStatus.Corrupt:
+                ShelfSession.BackupCorruptSnapshotFile(_sessionFilePath);
+                if (clearHiddenBeforeLoad) _hiddenRecycleItems.Clear();
+                _sessionLoadedForActiveDirectory = true;
+                FlushSessionSnapshotSynchronously();
+                _trayService.ShowSubtleBalloonIfNeeded(
+                    AppConstants.AppName,
+                    "历史面板记录已损坏并自动重置，电脑中的原图完全不受影响。");
+                return true;
+
+            case SnapshotLoadStatus.IoError:
+                ioLocked = true;
+                return false;
+
+            case SnapshotLoadStatus.Loaded:
+                ApplyLoadedSnapshot(load.Entries, clearHiddenBeforeLoad);
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private void ApplyLoadedSnapshot(IReadOnlyList<PersistedShelfEntry> saved, bool clearHiddenBeforeLoad)
+    {
         var now = DateTimeOffset.UtcNow;
         var maxAge = TimeSpan.FromMinutes(Math.Max(1, _settings.AutoDismissAfterMinutes));
         bool recycleActive = IsAutoRecycleActive(_settings);
 
         var visibleEntries = new List<PersistedShelfEntry>();
-        _hiddenRecycleItems.Clear();
+        if (clearHiddenBeforeLoad) _hiddenRecycleItems.Clear();
 
         foreach (var entry in saved)
         {
-            if (!AppConstants.IsSupportedImageFile(entry.OriginalPath) || !File.Exists(entry.OriginalPath))
+            if (entry is null || !AppConstants.IsSupportedImageFile(entry.OriginalPath) || !File.Exists(entry.OriginalPath))
                 continue;
             if (!InActiveDirectory(entry.OriginalPath)) continue;
 
@@ -136,11 +180,15 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         }
 
         var restored = _session.Add(visibleEntries, _settings.BatchWindowSeconds);
-        foreach (var photo in restored)
-            _hiddenRecycleItems.Remove(photo.Item.OriginalPath);
+        foreach (var tracked in _session.Tracked)
+            _hiddenRecycleItems.Remove(tracked.Item.OriginalPath);
         _sessionLoadedForActiveDirectory = true;
-        if (restored.Count + _hiddenRecycleItems.Count != saved.Count)
+
+        if (clearHiddenBeforeLoad && restored.Count + _hiddenRecycleItems.Count != saved.Count)
             PersistSessionSnapshot();
+        else if (!clearHiddenBeforeLoad && restored.Count > 0)
+            Refresh();
+
         if (restored.Count > 0)
             RunBackground(async token =>
             {
@@ -222,6 +270,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
     private int DismissExpiredFromShelfUi()
     {
+        if (!_sessionLoadedForActiveDirectory)
+            TryRecoverSessionForActiveDirectory(out _);
         if (!_settings.EnableAutoDismissFromShelf || _settings.AutoDismissAfterMinutes <= 0)
             return 0;
         var expired = _session.FindExpiredForDismiss(
@@ -288,13 +338,30 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private void Exit(object? sender, EventArgs e) => Post(ShutdownApplication);
     private void Post(Action action) => _dispatcher.InvokeAsync(() => { if (!_disposed) action(); });
 
+    internal void RecordAutoCollapseByOutsideClick() =>
+        _lastAutoCollapseTick = Environment.TickCount64;
+
     public void ToggleShelfVisibility()
     {
-        if (_shelf?.IsVisible == true) HideShelf();
-        else ShowShelfNoActivate();
+        if (_shelf?.IsVisible == true)
+        {
+            HideShelf();
+            return;
+        }
+        if (_lastAutoCollapseTick > 0
+            && Environment.TickCount64 - _lastAutoCollapseTick <= TrayToggleDebounceMs)
+        {
+            _lastAutoCollapseTick = 0;
+            return;
+        }
+        ShowShelfNoActivate();
     }
 
-    public void ShowShelfNoActivate() => _shelf?.Present();
+    public void ShowShelfNoActivate()
+    {
+        _lastAutoCollapseTick = 0;
+        _shelf?.Present();
+    }
     public void HideShelf() => _shelf?.Collapse();
     public void ShutdownApplication() => _shutdownCallback();
 
@@ -407,6 +474,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             var photos = await _dispatcher.InvokeAsync(() =>
             {
                 _sweep?.Cancel(); // A new arrival may reuse a path from the sweep snapshot.
+                if (!_sessionLoadedForActiveDirectory)
+                    TryRecoverSessionForActiveDirectory(out _);
                 var added = _session.Add(files.Where(f => InActiveDirectory(f.OriginalPath)), _settings.BatchWindowSeconds);
                 if (added.Count != 0)
                 {
@@ -429,9 +498,11 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     {
         await foreach (var photo in _jobs.Reader.ReadAllAsync(token))
         {
+            ThumbnailResult? result = null;
             try
             {
-                var result = await _imagePipeline.GetOrCreateThumbnailAsync(photo.Item.OriginalPath, 320, token);
+                result = await _imagePipeline.GetOrCreateThumbnailAndWarmupAsync(
+                    photo.Item.OriginalPath, 320, _settings.HeicJpegQuality, token);
                 var preview = new BitmapImage();
                 using (var stream = File.OpenRead(result.ThumbnailPath))
                 {
@@ -448,7 +519,10 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                 Trace.TraceWarning("无法加载预览：{0}", ex.Message);
                 await _updates.Writer.WriteAsync(() => photo.SetPreview(null, null), token);
             }
-            if (photo.Item.IsHeic) await _warmups.Writer.WriteAsync(photo, token);
+            // If fallback decoder already populated the compatible JPEG in the same pass, skip redundant warmup.
+            // Never await on _warmups so background conversion cannot backpressure decoding or new arrivals.
+            if (photo.Item.IsHeic && result?.UsedFallbackDecoder != true)
+                _warmups.Writer.TryWrite(photo);
         }
     }
 
@@ -541,6 +615,14 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     {
         if (!_session.Contains(photo)) return;
         _sweep?.Cancel();
+        if (!_sessionLoadedForActiveDirectory && !TryRecoverSessionForActiveDirectory(out bool ioLocked))
+        {
+            _shelf?.Notify(ioLocked
+                ? "本地记录文件正被占用，请稍后重试"
+                : "本地记录暂未就绪，请检查接收目录后重试");
+            return;
+        }
+        if (!_session.Contains(photo)) return;
         photo.TogglePin();
         if (!FlushSessionSnapshotSynchronously())
         {
@@ -559,6 +641,15 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         if (!recycle)
         {
             var selected = photos.Where(_session.Contains).ToArray();
+            if (selected.Length == 0) return;
+            if (!_sessionLoadedForActiveDirectory && !TryRecoverSessionForActiveDirectory(out bool ioLocked))
+            {
+                _shelf?.Notify(ioLocked
+                    ? "本地记录文件正被占用，移出未生效，请稍后重试"
+                    : "本地记录暂未就绪，移出未生效，请重试");
+                return;
+            }
+            selected = selected.Where(_session.Contains).ToArray();
             if (selected.Length == 0) return;
             var paths = selected.Select(p => p.Item.OriginalPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
             // Commit the proposed snapshot before changing rows or revoking in-memory eligibility.

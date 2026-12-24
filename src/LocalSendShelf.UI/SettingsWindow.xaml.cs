@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -98,6 +99,8 @@ public partial class SettingsWindow : Window
         }
     }
 
+    private static readonly Guid FolderIdDownloads = new("374DE290-123F-4565-9164-39C4925E467B");
+
     private static string? NormalizeDir(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
@@ -105,11 +108,83 @@ public partial class SettingsWindow : Window
         catch { return path; }
     }
 
+    private static string FormatDisplayPath(string path)
+    {
+        try
+        {
+            string full = Path.GetFullPath(path);
+            string? root = Path.GetPathRoot(full);
+            if (!string.IsNullOrEmpty(root) && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+                return full;
+            return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return path;
+        }
+    }
+
+    internal static bool IsSystemDownloadsDirectory(string? path)
+    {
+        string? normalized = NormalizeDir(path);
+        if (string.IsNullOrWhiteSpace(normalized)) return false;
+
+        string? knownDownloads = TryGetKnownDownloadsDirectory();
+        if (!string.IsNullOrWhiteSpace(knownDownloads)
+            && string.Equals(normalized, NormalizeDir(knownDownloads), StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            string defaultDownloads = Path.Combine(userProfile, "Downloads");
+            if (string.Equals(normalized, NormalizeDir(defaultDownloads), StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static string? TryGetKnownDownloadsDirectory()
+    {
+        nint pathPtr = 0;
+        try
+        {
+            int hr = SHGetKnownFolderPath(FolderIdDownloads, 0, 0, out pathPtr);
+            return hr == 0 && pathPtr != 0 ? Marshal.PtrToStringUni(pathPtr) : null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (pathPtr != 0) Marshal.FreeCoTaskMem(pathPtr);
+        }
+    }
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHGetKnownFolderPath(
+        in Guid rfid,
+        uint dwFlags,
+        nint hToken,
+        out nint ppszPath);
+
     private void RecycleClick(object sender, RoutedEventArgs e)
     {
         _confirmed = false;
         if (RecycleSwitch.IsChecked != true) return;
         RecycleSwitch.IsChecked = false;
+        if (string.IsNullOrWhiteSpace(_path))
+        {
+            ErrorLabel.Text = "请先选择接收文件夹，再开启定时清理";
+            return;
+        }
+
+        ConfirmPathText.Text = FormatDisplayPath(_path);
+        ConfirmDownloadsWarning.Visibility = IsSystemDownloadsDirectory(_path)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
         Confirmation.Visibility = Visibility.Visible;
         Form.IsEnabled = false;
         Decline.Focus();
