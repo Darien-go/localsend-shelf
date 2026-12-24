@@ -9,4 +9,7 @@
   <ItemGroup>
     <ProjectReference Include="..\LocalSendShelf.Core\LocalSendShelf.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LocalSendShelf.UI.Tests" />
+  </ItemGroup>
 </Project>

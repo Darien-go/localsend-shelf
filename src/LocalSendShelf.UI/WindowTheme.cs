@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -7,6 +8,19 @@ namespace LocalSendShelf.UI;
 
 internal static class WindowTheme
 {
+    private const int WmSettingChange = 0x001A;
+    private const int WmThemeChanged = 0x031A;
+
+    internal static bool ShouldRefreshForWindowMessage(int msg, nint lParam)
+    {
+        if (msg == WmThemeChanged)
+            return true;
+        if (msg != WmSettingChange)
+            return false;
+        return lParam == 0
+            || string.Equals(Marshal.PtrToStringUni(lParam), "ImmersiveColorSet", StringComparison.Ordinal);
+    }
+
     public static void Attach(Window window, IWindowIntegrationService integration)
     {
         var hwnd = new WindowInteropHelper(window).Handle;
@@ -84,8 +98,7 @@ internal static class WindowTheme
         Apply();
         HwndSource.FromHwnd(hwnd)?.AddHook((nint h, int msg, nint w, nint l, ref bool handled) =>
         {
-            const int SettingsChanged = 0x001A, ThemeChanged = 0x031A;
-            if (msg is SettingsChanged or ThemeChanged) Apply();
+            if (ShouldRefreshForWindowMessage(msg, l)) Apply();
             return 0;
         });
     }

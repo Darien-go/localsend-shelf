@@ -1,9 +1,9 @@
 <Window x:Class="LocalSendShelf.UI.SettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="LocalSend Shelf · 设置" Width="516" Height="680"
+        Title="LocalSend Shelf · 设置" Width="524" Height="700"
         MinWidth="460" MinHeight="460" WindowStartupLocation="CenterScreen"
-        ShowInTaskbar="False" Background="{DynamicResource Canvas}" Foreground="{DynamicResource Ink}"
+        ShowInTaskbar="True" Background="{DynamicResource Canvas}" Foreground="{DynamicResource Ink}"
         FontFamily="Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI" FontSize="13.5"
         UseLayoutRounding="True" SnapsToDevicePixels="True" PreviewKeyDown="OnKeyPressed">
     <Window.Resources>
@@ -66,8 +66,8 @@
                     BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}">
                 <DockPanel>
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <Button Content="取消" Width="78" Click="CancelClick"/>
-                        <Button Content="保存" Width="82" Margin="8,0,0,0" Style="{StaticResource Primary}" Click="SaveClick"/>
+                        <Button x:Name="CancelButton" MinWidth="78" Click="CancelClick"/>
+                        <Button x:Name="SaveButton" MinWidth="82" Margin="8,0,0,0" Style="{StaticResource Primary}" Click="SaveClick"/>
                     </StackPanel>
                     <TextBlock x:Name="ErrorLabel" Foreground="{DynamicResource Danger}" FontSize="12"
                                TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -79,36 +79,47 @@
                     <!-- Receive directory -->
                     <Border Style="{StaticResource Card}" Padding="16,14">
                         <StackPanel>
-                            <TextBlock Text="LocalSend 接收目录" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
+                            <TextBlock x:Name="DirectorySectionTitle" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
                             <TextBlock x:Name="PathLabel" Margin="0,6,0,2" TextWrapping="Wrap"
                                        Foreground="{DynamicResource AccentLight}" FontSize="12.5"/>
                             <TextBlock x:Name="SourceLabel" Style="{StaticResource Detail}"/>
                             <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                                <Button Content="选择文件夹" Click="BrowseClick"/>
-                                <Button Content="重新自动探测" Margin="8,0,0,0" Click="DetectClick"/>
+                                <Button x:Name="BrowseButton" Click="BrowseClick"/>
+                                <Button x:Name="DetectButton" Margin="8,0,0,0" Click="DetectClick"/>
                             </StackPanel>
                         </StackPanel>
                     </Border>
 
-                    <!-- Popup & auto-hide -->
+                    <!-- Popup, non-image files & auto-hide -->
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
-                            <CheckBox x:Name="PopupSwitch" Style="{StaticResource Switch}" Content="收到新照片时自动滑出"/>
-                            <CheckBox x:Name="FullscreenSwitch" Style="{StaticResource Switch}" Content="全屏看视频 / 演示 / 游戏时免打扰"/>
+                            <CheckBox x:Name="PopupSwitch" Style="{StaticResource Switch}"/>
+                            <CheckBox x:Name="FullscreenSwitch" Style="{StaticResource Switch}"/>
+                            <CheckBox x:Name="IncludeNonImageSwitch" Style="{StaticResource Switch}"/>
                             <DockPanel Margin="0,8,0,4">
-                                <TextBlock Text="鼠标离开后自动收起" VerticalAlignment="Center" Foreground="{DynamicResource Ink}"/>
-                                <TextBlock DockPanel.Dock="Right" Width="46" TextAlignment="Right"
-                                           Foreground="{DynamicResource AccentLight}" FontWeight="SemiBold"
-                                           Text="{Binding Value, ElementName=TimeoutSlider, StringFormat={}{0:0} 秒}"/>
+                                <TextBlock x:Name="TimeoutLabel" VerticalAlignment="Center" Foreground="{DynamicResource Ink}"/>
+                                <TextBlock x:Name="TimeoutValueLabel" DockPanel.Dock="Right" Width="52" TextAlignment="Right"
+                                           Foreground="{DynamicResource AccentLight}" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                 <Slider x:Name="TimeoutSlider" Minimum="3" Maximum="60" IsSnapToTickEnabled="True"
-                                        TickFrequency="1" Margin="16,0,6,0" AutomationProperties.Name="自动收起秒数"/>
+                                        TickFrequency="1" Margin="16,0,6,0" ValueChanged="TimeoutSliderChanged"/>
                             </DockPanel>
                         </StackPanel>
                     </Border>
 
-                    <!-- Startup -->
-                    <Border Style="{StaticResource Card}" Padding="16,6">
-                        <CheckBox x:Name="StartupSwitch" Style="{StaticResource Switch}" Content="开机自动启动"/>
+                    <!-- Startup & language -->
+                    <Border Style="{StaticResource Card}" Padding="16,8,16,12">
+                        <StackPanel>
+                            <CheckBox x:Name="StartupSwitch" Style="{StaticResource Switch}"/>
+                            <DockPanel Margin="0,6,0,0">
+                                <TextBlock x:Name="LanguageLabel" VerticalAlignment="Center" Foreground="{DynamicResource Ink}"/>
+                                <ComboBox x:Name="LanguageComboBox" DockPanel.Dock="Right" Width="188"
+                                          HorizontalAlignment="Right" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="跟随系统 (Auto)" Tag="auto"/>
+                                    <ComboBoxItem Content="简体中文" Tag="zh-CN"/>
+                                    <ComboBoxItem Content="English" Tag="en-US"/>
+                                </ComboBox>
+                            </DockPanel>
+                        </StackPanel>
                     </Border>
 
                     <!-- Safe view-only auto-dismiss -->
@@ -117,21 +128,19 @@
                             <DockPanel>
                                 <Border DockPanel.Dock="Right" Background="{DynamicResource Tint}" CornerRadius="6"
                                         Padding="7,2" VerticalAlignment="Center" Margin="8,0,0,0">
-                                    <TextBlock Text="安全 · 不删原图" FontSize="10.5" FontWeight="SemiBold"
+                                    <TextBlock x:Name="DismissBadgeText" FontSize="10.5" FontWeight="SemiBold"
                                                Foreground="{DynamicResource AccentLight}"/>
                                 </Border>
-                                <CheckBox x:Name="DismissSwitch" Style="{StaticResource Switch}"
-                                          Content="定时从面板移出（仅隐藏）" FontWeight="SemiBold"/>
+                                <CheckBox x:Name="DismissSwitch" Style="{StaticResource Switch}" FontWeight="SemiBold"/>
                             </DockPanel>
-                            <TextBlock Style="{StaticResource Detail}" Margin="0,2,0,0"
-                                       Text="到点后只从本软件面板里隐藏，不会删除或移动电脑里的原图；重启电脑后会保留未过期的照片，已钉住的照片不会被移出。"/>
+                            <TextBlock x:Name="DismissDetailText" Style="{StaticResource Detail}" Margin="0,2,0,0"/>
                             <StackPanel IsEnabled="{Binding IsChecked, ElementName=DismissSwitch}">
-                                <TextBlock Text="面板保留显示时长" Margin="0,10,0,7" FontSize="12" Foreground="{DynamicResource Muted}"/>
+                                <TextBlock x:Name="DismissDurationHeading" Margin="0,10,0,7" FontSize="12" Foreground="{DynamicResource Muted}"/>
                                 <UniformGrid x:Name="DismissDurations" Columns="4">
-                                    <RadioButton GroupName="DismissDuration" Style="{StaticResource Duration}" Content="30 分钟" Tag="30"/>
-                                    <RadioButton GroupName="DismissDuration" Style="{StaticResource Duration}" Content="2 小时" Tag="120"/>
-                                    <RadioButton GroupName="DismissDuration" Style="{StaticResource Duration}" Content="6 小时" Tag="360"/>
-                                    <RadioButton GroupName="DismissDuration" Style="{StaticResource Duration}" Content="24 小时" Tag="1440"/>
+                                    <RadioButton x:Name="DismissOpt30" GroupName="DismissDuration" Style="{StaticResource Duration}" Tag="30"/>
+                                    <RadioButton x:Name="DismissOpt120" GroupName="DismissDuration" Style="{StaticResource Duration}" Tag="120"/>
+                                    <RadioButton x:Name="DismissOpt360" GroupName="DismissDuration" Style="{StaticResource Duration}" Tag="360"/>
+                                    <RadioButton x:Name="DismissOpt1440" GroupName="DismissDuration" Style="{StaticResource Duration}" Tag="1440"/>
                                 </UniformGrid>
                             </StackPanel>
                         </StackPanel>
@@ -143,21 +152,19 @@
                             <DockPanel>
                                 <Border DockPanel.Dock="Right" Background="{DynamicResource WarningTint}" CornerRadius="6"
                                         Padding="7,2" VerticalAlignment="Center" Margin="8,0,0,0">
-                                    <TextBlock Text="移入回收站" FontSize="10.5" FontWeight="SemiBold"
+                                    <TextBlock x:Name="RecycleBadgeText" FontSize="10.5" FontWeight="SemiBold"
                                                Foreground="{DynamicResource Warning}"/>
                                 </Border>
-                                <CheckBox x:Name="RecycleSwitch" Style="{StaticResource Switch}"
-                                          Content="定时清理临时原图" FontWeight="SemiBold" Click="RecycleClick"/>
+                                <CheckBox x:Name="RecycleSwitch" Style="{StaticResource Switch}" FontWeight="SemiBold" Click="RecycleClick"/>
                             </DockPanel>
-                            <TextBlock x:Name="WarningText" Style="{StaticResource Detail}" Margin="0,2,0,0"
-                                       Text="开启后将自动把超时的已接收原图移入 Windows 回收站（可随时恢复），已钉住的图片不会被清理。"/>
+                            <TextBlock x:Name="WarningText" Style="{StaticResource Detail}" Margin="0,2,0,0"/>
                             <StackPanel IsEnabled="{Binding IsChecked, ElementName=RecycleSwitch}">
-                                <TextBlock Text="原图保留时长" Margin="0,10,0,7" FontSize="12" Foreground="{DynamicResource Muted}"/>
+                                <TextBlock x:Name="RecycleDurationHeading" Margin="0,10,0,7" FontSize="12" Foreground="{DynamicResource Muted}"/>
                                 <UniformGrid x:Name="Durations" Columns="4">
-                                    <RadioButton GroupName="RecycleDuration" Style="{StaticResource Duration}" Content="12 小时" Tag="12"/>
-                                    <RadioButton GroupName="RecycleDuration" Style="{StaticResource Duration}" Content="24 小时" Tag="24"/>
-                                    <RadioButton GroupName="RecycleDuration" Style="{StaticResource Duration}" Content="72 小时" Tag="72"/>
-                                    <RadioButton GroupName="RecycleDuration" Style="{StaticResource Duration}" Content="7 天" Tag="168"/>
+                                    <RadioButton x:Name="RecycleOpt12" GroupName="RecycleDuration" Style="{StaticResource Duration}" Tag="12"/>
+                                    <RadioButton x:Name="RecycleOpt24" GroupName="RecycleDuration" Style="{StaticResource Duration}" Tag="24"/>
+                                    <RadioButton x:Name="RecycleOpt72" GroupName="RecycleDuration" Style="{StaticResource Duration}" Tag="72"/>
+                                    <RadioButton x:Name="RecycleOpt168" GroupName="RecycleDuration" Style="{StaticResource Duration}" Tag="168"/>
                                 </UniformGrid>
                             </StackPanel>
                         </StackPanel>
@@ -166,49 +173,53 @@
             </ScrollViewer>
         </DockPanel>
 
-        <!-- Two-step confirmation overlay for B-tier auto-recycle -->
+        <!-- Two-step confirmation overlay for B-tier auto-recycle (scroll-protected for compact / high-DPI screens) -->
         <Grid Background="#99000000" Visibility="Collapsed" x:Name="Confirmation"
-              KeyboardNavigation.TabNavigation="Cycle" AutomationProperties.Name="确认开启定时清理">
-            <Border Style="{StaticResource Card}" Width="420" Padding="24" VerticalAlignment="Center"
-                    Background="{DynamicResource SurfaceElevated}" BorderBrush="{DynamicResource LineStrong}">
-                <StackPanel>
-                    <TextBlock Text="确认开启原图定时清理？" FontSize="17" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
-                    <TextBlock Text="将授权定时清理以下目录中通过 LocalSend 接收的超时图片："
-                               TextWrapping="Wrap" LineHeight="21"
-                               Foreground="{DynamicResource InkSecondary}" Margin="0,12,0,8"/>
-
-                    <!-- Highlighted monospace authorized directory box -->
-                    <Border Background="{DynamicResource SurfaceSubtle}"
-                            BorderBrush="{DynamicResource TintBorder}"
-                            BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
-                        <TextBlock x:Name="ConfirmPathText"
-                                   FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
-                                   FontSize="12.5" FontWeight="Bold"
-                                   Foreground="{DynamicResource AccentLight}"
+              KeyboardNavigation.TabNavigation="Cycle">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          Padding="16">
+                <Border Style="{StaticResource Card}" MaxWidth="424" Margin="0" Padding="24"
+                        VerticalAlignment="Center" HorizontalAlignment="Center"
+                        Background="{DynamicResource SurfaceElevated}" BorderBrush="{DynamicResource LineStrong}">
+                    <StackPanel>
+                        <TextBlock x:Name="ConfirmTitleText" FontSize="17" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"
                                    TextWrapping="Wrap"/>
-                    </Border>
+                        <TextBlock x:Name="ConfirmLeadText"
+                                   TextWrapping="Wrap" LineHeight="21"
+                                   Foreground="{DynamicResource InkSecondary}" Margin="0,12,0,8"/>
 
-                    <!-- Amber warning when targeting the default Windows Downloads directory -->
-                    <Border x:Name="ConfirmDownloadsWarning" Visibility="Collapsed"
-                            Background="{DynamicResource WarningTint}"
-                            BorderBrush="{DynamicResource WarningBorder}"
-                            BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
-                        <TextBlock Text="注意：当前为系统默认「下载」目录，强烈建议先为 LocalSend 指定单独的接收文件夹再开启自动回收。"
-                                   Foreground="{DynamicResource Warning}"
-                                   FontSize="12" FontWeight="SemiBold"
-                                   TextWrapping="Wrap" LineHeight="19"/>
-                    </Border>
+                        <!-- Highlighted monospace authorized directory box -->
+                        <Border Background="{DynamicResource SurfaceSubtle}"
+                                BorderBrush="{DynamicResource TintBorder}"
+                                BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
+                            <TextBlock x:Name="ConfirmPathText"
+                                       FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
+                                       FontSize="12.5" FontWeight="Bold"
+                                       Foreground="{DynamicResource AccentLight}"
+                                       TextWrapping="Wrap"/>
+                        </Border>
 
-                    <TextBlock Text="{Binding Text, ElementName=WarningText}" TextWrapping="Wrap" LineHeight="20"
-                               Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,0,0,4"/>
-                    <TextBlock Text="保存设置后生效；仅移入 Windows 回收站，不会直接永久删除。"
-                               Style="{StaticResource Detail}"/>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
-                        <Button x:Name="Decline" Content="取消" Width="88" Click="DeclineClick"/>
-                        <Button Content="确认开启" Style="{StaticResource Primary}" Margin="8,0,0,0" Width="96" Click="ConfirmClick"/>
+                        <!-- Amber warning when targeting the default Windows Downloads directory -->
+                        <Border x:Name="ConfirmDownloadsWarning" Visibility="Collapsed"
+                                Background="{DynamicResource WarningTint}"
+                                BorderBrush="{DynamicResource WarningBorder}"
+                                BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
+                            <TextBlock x:Name="ConfirmDownloadsWarningText"
+                                       Foreground="{DynamicResource Warning}"
+                                       FontSize="12" FontWeight="SemiBold"
+                                       TextWrapping="Wrap" LineHeight="19"/>
+                        </Border>
+
+                        <TextBlock Text="{Binding Text, ElementName=WarningText}" TextWrapping="Wrap" LineHeight="20"
+                                   Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,0,0,4"/>
+                        <TextBlock x:Name="ConfirmFooterNote" Style="{StaticResource Detail}"/>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+                            <Button x:Name="Decline" MinWidth="88" Click="DeclineClick"/>
+                            <Button x:Name="ConfirmEnableButton" Style="{StaticResource Primary}" Margin="8,0,0,0" MinWidth="96" Click="ConfirmClick"/>
+                        </StackPanel>
                     </StackPanel>
-                </StackPanel>
-            </Border>
+                </Border>
+            </ScrollViewer>
         </Grid>
     </Grid>
 </Window>

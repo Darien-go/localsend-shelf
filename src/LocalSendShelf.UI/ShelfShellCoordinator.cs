@@ -6,6 +6,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Constants;
+using LocalSendShelf.Core.Localization;
 using LocalSendShelf.Core.Models;
 
 namespace LocalSendShelf.UI;
@@ -22,6 +23,9 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private readonly IFileSafetyService _fileSafetyService;
     private readonly ISettingsStore _settingsStore;
     private readonly Action _shutdownCallback;
+    private readonly string _sessionFilePath;
+    private readonly string _cacheDirectory;
+    private readonly bool _createWindow;
 
     public ShelfShellCoordinator(
         IImagePipelineService imagePipeline,
@@ -34,6 +38,37 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         IFileSafetyService fileSafetyService,
         ISettingsStore settingsStore,
         Action shutdownCallback)
+        : this(
+            imagePipeline,
+            localSendDiscovery,
+            fileWatcher,
+            trayService,
+            windowIntegration,
+            dragDropService,
+            clipboardService,
+            fileSafetyService,
+            settingsStore,
+            shutdownCallback,
+            sessionFilePath: null,
+            cacheDirectory: null,
+            createWindow: true)
+    {
+    }
+
+    internal ShelfShellCoordinator(
+        IImagePipelineService imagePipeline,
+        ILocalSendDiscoveryService localSendDiscovery,
+        IFileWatcherService fileWatcher,
+        ITrayService trayService,
+        IWindowIntegrationService windowIntegration,
+        IDragDropService dragDropService,
+        IClipboardService clipboardService,
+        IFileSafetyService fileSafetyService,
+        ISettingsStore settingsStore,
+        Action shutdownCallback,
+        string? sessionFilePath,
+        string? cacheDirectory,
+        bool createWindow)
     {
         _imagePipeline = imagePipeline;
         _localSendDiscovery = localSendDiscovery;
@@ -45,6 +80,13 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         _fileSafetyService = fileSafetyService;
         _settingsStore = settingsStore;
         _shutdownCallback = shutdownCallback;
+        _sessionFilePath = string.IsNullOrWhiteSpace(sessionFilePath)
+            ? AppConstants.GetDefaultSessionFilePath()
+            : sessionFilePath;
+        _cacheDirectory = string.IsNullOrWhiteSpace(cacheDirectory)
+            ? AppConstants.GetDefaultCacheDirectory()
+            : cacheDirectory;
+        _createWindow = createWindow;
     }
 
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
@@ -61,11 +103,11 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private readonly int _parallelism = Math.Min(4, Math.Max(2, Environment.ProcessorCount / 2));
     private readonly SemaphoreSlim _conversions = new(2);
     private readonly Dictionary<string, ShelfItem> _hiddenRecycleItems = new(StringComparer.OrdinalIgnoreCase);
-    private readonly string _sessionFilePath = AppConstants.GetDefaultSessionFilePath();
     private readonly object _sessionWriteLock = new();
     private const long TrayToggleDebounceMs = 180;
     private long _sessionVersion;
     private long _lastAutoCollapseTick;
+    private bool _started;
     private bool _sessionLoadedForActiveDirectory;
     private CancellationTokenSource? _sweep;
     private volatile AppSettings _settings = new();
@@ -74,11 +116,18 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private string? _directory;
     private volatile bool _disposed;
 
+    internal ShelfSession Session => _session;
+    internal void SaveSettings(AppSettings next, string path) => Save(next, path);
+
     public void Start()
     {
         _dispatcher.VerifyAccess();
-        if (_disposed || _shelf != null) return;
+        if (_disposed || _started) return;
+        _started = true;
+
         _settings = _settingsStore.Load();
+        UiStrings.SetLanguage(_settings.UiLanguage);
+
         var path = string.IsNullOrWhiteSpace(_settings.WatchDirectory)
             ? DetectDirectory().DetectedPath : _settings.WatchDirectory;
 
@@ -88,18 +137,26 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         _trayService.ExitRequested += Exit;
         _trayService.Initialize();
         _fileWatcher.ImageArrived += OnArrived;
+        _fileWatcher.SetIncludeNonImageFiles(_settings.IncludeNonImageFiles);
         if (!string.IsNullOrWhiteSpace(path))
         {
             try { Watch(path); }
             catch (Exception ex) { Trace.TraceWarning("监听目录失败：{0}", ex); }
         }
 
-        _shelf = new ShelfWindow(this, _windowIntegration, _session.Rows);
-        new WindowInteropHelper(_shelf).EnsureHandle();
+        if (_createWindow)
+        {
+            _shelf = new ShelfWindow(this, _windowIntegration, _session.Rows);
+            new WindowInteropHelper(_shelf).EnsureHandle();
+        }
         RestorePersistedSession();
         Refresh();
         if (_directory == null)
-            _trayService.ShowSubtleBalloonIfNeeded(AppConstants.AppName, "未能监听接收目录，请在设置中选择文件夹。");
+        {
+            _trayService.ShowSubtleBalloonIfNeeded(
+                AppConstants.AppName,
+                UiStrings.T("未能监听接收目录，请在设置中选择文件夹。", "Unable to watch receive folder. Please choose one in Settings."));
+        }
 
         RunBackground(PumpArrivals);
         RunBackground(PumpUpdates);
@@ -137,7 +194,9 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                 FlushSessionSnapshotSynchronously();
                 _trayService.ShowSubtleBalloonIfNeeded(
                     AppConstants.AppName,
-                    "历史面板记录已损坏并自动重置，电脑中的原图完全不受影响。");
+                    UiStrings.T(
+                        "历史面板记录已损坏并自动重置，电脑中的原文件完全不受影响。",
+                        "Shelf history was corrupted and reset. Your original files are untouched."));
                 return true;
 
             case SnapshotLoadStatus.IoError:
@@ -164,7 +223,9 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
         foreach (var entry in saved)
         {
-            if (entry is null || !AppConstants.IsSupportedImageFile(entry.OriginalPath) || !File.Exists(entry.OriginalPath))
+            if (entry is null
+                || !AppConstants.IsSupportedShelfFile(entry.OriginalPath, _settings.IncludeNonImageFiles)
+                || !File.Exists(entry.OriginalPath))
                 continue;
             if (!InActiveDirectory(entry.OriginalPath)) continue;
 
@@ -306,7 +367,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         catch (Exception ex)
         {
             Trace.TraceWarning("探测目录失败：{0}", ex);
-            return new(null, "未能自动探测接收目录", false);
+            return new(null, UiStrings.T("未能自动探测接收目录", "Unable to auto-detect receive folder"), false);
         }
     }
 
@@ -315,21 +376,33 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         bool recycleActive = IsAutoRecycleActive(_settings);
         string policy = (_settings.EnableAutoDismissFromShelf, recycleActive) switch
         {
-            (true, true) => $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}移出 · {_settings.AutoRecycleAfterHours}小时回收",
-            (true, false) => $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}后仅移出显示 · 原图保留",
-            (false, true) => $"原图将在{_settings.AutoRecycleAfterHours}小时后移入回收站",
-            (false, false) => "原图安全保留"
+            (true, true) => UiStrings.T(
+                $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}移出 · {_settings.AutoRecycleAfterHours}小时回收",
+                $"Hide {FormatMinutes(_settings.AutoDismissAfterMinutes)} · Recycle {_settings.AutoRecycleAfterHours}h"),
+            (true, false) => UiStrings.T(
+                $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}后仅移出显示 · 原文件保留",
+                $"Hide {FormatMinutes(_settings.AutoDismissAfterMinutes)} · Files kept"),
+            (false, true) => UiStrings.T(
+                $"原文件将在{_settings.AutoRecycleAfterHours}小时后移入回收站",
+                $"Auto-recycle in {_settings.AutoRecycleAfterHours}h"),
+            (false, false) => UiStrings.T("原文件安全保留", "Files kept safely")
         };
         _shelf?.Refresh(_session.Count, _directory, Math.Clamp(_settings.AutoHideSeconds, 3, 60), policy);
-        _trayService.UpdateStatusTooltip(_directory == null ? "LocalSend Shelf · 未监听目录"
-            : $"LocalSend Shelf · {_session.Count} 张照片");
+
+        bool allImages = _session.Count == 0 || _session.Tracked.All(p => p.Item.IsImage);
+        string countText = allImages
+            ? UiStrings.T($"{_session.Count} 张照片", $"{_session.Count} {(_session.Count == 1 ? "photo" : "photos")}")
+            : UiStrings.T($"{_session.Count} 项文件", $"{_session.Count} {(_session.Count == 1 ? "item" : "items")}");
+        _trayService.UpdateStatusTooltip(_directory == null
+            ? UiStrings.T("LocalSend Shelf · 未监听目录", "LocalSend Shelf · No folder")
+            : $"LocalSend Shelf · {countText}");
     }
 
     private static string FormatMinutes(int minutes) => minutes switch
     {
-        < 60 => $"{minutes}分钟",
-        var m when m % 60 == 0 => $"{m / 60}小时",
-        _ => $"{minutes}分钟"
+        < 60 => UiStrings.T($"{minutes}分钟", $"{minutes}m"),
+        var m when m % 60 == 0 => UiStrings.T($"{m / 60}小时", $"{m / 60}h"),
+        _ => UiStrings.T($"{minutes}分钟", $"{minutes}m")
     };
 
     private void Toggle(object? sender, EventArgs e) => Post(ToggleShelfVisibility);
@@ -371,8 +444,9 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         try { _fileSafetyService.OpenFolder(_directory); }
         catch (Exception)
         {
-            if (_shelf?.IsVisible == true) _shelf.Notify("无法打开接收文件夹，请检查目录");
-            else _trayService.ShowSubtleBalloonIfNeeded(AppConstants.AppName, "无法打开接收文件夹，请检查目录。");
+            string message = UiStrings.T("无法打开接收文件夹，请检查目录", "Unable to open receive folder. Please check the path.");
+            if (_shelf?.IsVisible == true) _shelf.Notify(message);
+            else _trayService.ShowSubtleBalloonIfNeeded(AppConstants.AppName, message);
         }
     }
 
@@ -385,7 +459,13 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             _dialog.Activate();
             return;
         }
-        _dialog = new SettingsWindow(_settings, _directory, DetectDirectory, Save, _windowIntegration);
+        _dialog = new SettingsWindow(
+            _settings,
+            _directory,
+            DetectDirectory,
+            _localSendDiscovery.GetSystemDownloadsDirectory,
+            Save,
+            _windowIntegration);
         _dialog.Closed += (_, _) => _dialog = null;
         if (_shelf?.IsPinned == false) HideShelf();
         _dialog.Show();
@@ -395,11 +475,13 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     {
         _sweep?.Cancel();
         var previous = _directory;
+        var previousIncludeNonImage = _settings.IncludeNonImageFiles;
         bool changed = previous == null || !string.Equals(NormalizeDir(previous), NormalizeDir(path), StringComparison.OrdinalIgnoreCase);
-        string executable = Environment.ProcessPath ?? throw new InvalidOperationException("无法定位应用程序");
+        string executable = Environment.ProcessPath ?? throw new InvalidOperationException("Unable to locate application executable.");
         bool startupApplied = false;
         try
         {
+            _fileWatcher.SetIncludeNonImageFiles(next.IncludeNonImageFiles);
             if (changed)
             {
                 _fileWatcher.Stop();
@@ -412,6 +494,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         }
         catch
         {
+            _fileWatcher.SetIncludeNonImageFiles(previousIncludeNonImage);
             if (changed)
             {
                 _fileWatcher.Stop();
@@ -426,6 +509,11 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             throw;
         }
         _settings = next;
+        UiStrings.SetLanguage(next.UiLanguage);
+        _trayService.RefreshLabels();
+        _session.RefreshLocalization();
+        _shelf?.ApplyLocalization();
+
         if (changed || !IsAutoRecycleActive(next))
         {
             _hiddenRecycleItems.Clear();
@@ -439,7 +527,11 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                     _sessionLoadedForActiveDirectory = true;
             }
             if (!FlushSessionSnapshotSynchronously())
-                _trayService.ShowSubtleBalloonIfNeeded(AppConstants.AppName, "本地记录保存失败，请检查磁盘权限。");
+            {
+                _trayService.ShowSubtleBalloonIfNeeded(
+                    AppConstants.AppName,
+                    UiStrings.T("本地记录保存失败，请检查磁盘权限。", "Failed to save shelf history. Please check disk permissions."));
+            }
         }
         DismissExpiredFromShelfUi();
         Refresh();
@@ -456,11 +548,21 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         });
     }
 
-    private async void OnArrived(object? sender, FileArrivedEventArgs file)
+    private void OnArrived(object? sender, FileArrivedEventArgs file)
     {
-        if (_disposed || !AppConstants.IsSupportedImageFile(file.FilePath)) return;
-        try { await _arrivals.Writer.WriteAsync(file, _lifetime.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) { }
+        if (_disposed || !AppConstants.IsSupportedShelfFile(file.FilePath, _settings.IncludeNonImageFiles))
+            return;
+
+        if (_arrivals.Writer.TryWrite(file))
+            return;
+
+        var token = _lifetime.Token;
+        _ = Task.Run(async () =>
+        {
+            try { await _arrivals.Writer.WriteAsync(file, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Trace.TraceWarning("入队新文件失败：{0}", ex.Message); }
+        });
     }
 
     private async Task PumpArrivals(CancellationToken token)
@@ -494,24 +596,52 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         }
     }
 
+    private static BitmapImage LoadFrozenBitmap(string filePath)
+    {
+        var preview = new BitmapImage();
+        using (var stream = File.OpenRead(filePath))
+        {
+            preview.BeginInit();
+            preview.CacheOption = BitmapCacheOption.OnLoad;
+            preview.StreamSource = stream;
+            preview.EndInit();
+        }
+        preview.Freeze();
+        return preview;
+    }
+
     private async Task Decode(CancellationToken token)
     {
         await foreach (var photo in _jobs.Reader.ReadAllAsync(token))
         {
+            if (!photo.Item.IsImage)
+            {
+                string? previewPath = null;
+                BitmapImage? preview = null;
+                try
+                {
+                    previewPath = await _fileSafetyService.TryExtractShellPreviewAsync(
+                        photo.Item.OriginalPath, _cacheDirectory, 256, token);
+                    if (!string.IsNullOrWhiteSpace(previewPath) && File.Exists(previewPath))
+                        preview = LoadFrozenBitmap(previewPath);
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested)
+                {
+                    Trace.TraceWarning("提取文件预览失败：{0}", ex.Message);
+                    previewPath = null;
+                    preview = null;
+                }
+
+                await _updates.Writer.WriteAsync(() => photo.SetFilePreview(previewPath, preview), token);
+                continue;
+            }
+
             ThumbnailResult? result = null;
             try
             {
                 result = await _imagePipeline.GetOrCreateThumbnailAndWarmupAsync(
                     photo.Item.OriginalPath, 320, _settings.HeicJpegQuality, token);
-                var preview = new BitmapImage();
-                using (var stream = File.OpenRead(result.ThumbnailPath))
-                {
-                    preview.BeginInit();
-                    preview.CacheOption = BitmapCacheOption.OnLoad;
-                    preview.StreamSource = stream;
-                    preview.EndInit();
-                }
-                preview.Freeze();
+                var preview = LoadFrozenBitmap(result.ThumbnailPath);
                 await _updates.Writer.WriteAsync(() => photo.SetPreview(result, preview), token);
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
@@ -582,7 +712,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
-                Trace.TraceWarning("准备拖拽图片失败：{0}", ex.Message);
+                Trace.TraceWarning("准备拖拽文件失败：{0}", ex.Message);
             }
             return (Path: (string?)null, Missing: OriginalMissing(original));
         })), token);
@@ -598,15 +728,16 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     internal async Task Copy(PhotoViewModel photo)
     {
         var token = _lifetime.Token;
-        var data = await Task.Run(async () =>
+        if (!photo.Item.IsImage)
         {
-            string path = await Compatible(photo, token);
-            string renderSource = File.Exists(photo.Item.OriginalPath) ? photo.Item.OriginalPath : path;
-            var png = await _imagePipeline.RenderClipboardPngBytesAsync(renderSource, token);
-            return (path, png);
-        }, token);
-        await _clipboardService.CopyImageForWebAndSocialAsync(data.path, data.png, token);
-        _shelf?.Notify("已复制，可直接粘贴到微信 / AI / 网页");
+            await _clipboardService.CopyFilesAsync([photo.Item.OriginalPath], token);
+            _shelf?.Notify(UiStrings.T("已复制文件", "File copied"));
+            return;
+        }
+
+        string path = await Task.Run(() => Compatible(photo, token), token);
+        await _clipboardService.CopyImageFromFileAsync(path, token);
+        _shelf?.Notify(UiStrings.T("已复制，可直接粘贴到微信 / AI / 网页", "Copied — paste directly into chat / AI / web"));
     }
 
     internal void Reveal(PhotoViewModel photo) => _fileSafetyService.RevealInExplorer(photo.Item.OriginalPath);
@@ -618,8 +749,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         if (!_sessionLoadedForActiveDirectory && !TryRecoverSessionForActiveDirectory(out bool ioLocked))
         {
             _shelf?.Notify(ioLocked
-                ? "本地记录文件正被占用，请稍后重试"
-                : "本地记录暂未就绪，请检查接收目录后重试");
+                ? UiStrings.T("本地记录文件正被占用，请稍后重试", "Shelf history is in use. Please try again.")
+                : UiStrings.T("本地记录暂未就绪，请检查接收目录后重试", "Shelf history is not ready. Please check the receive folder."));
             return;
         }
         if (!_session.Contains(photo)) return;
@@ -628,11 +759,13 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         {
             photo.TogglePin();
             _shelf?.Notify(photo.Item.IsPinned
-                ? "本地记录保存失败，取消钉住未生效，请重试"
-                : "本地记录保存失败，钉住未生效，请重试");
+                ? UiStrings.T("本地记录保存失败，取消钉住未生效，请重试", "Failed to save history; unpin did not take effect.")
+                : UiStrings.T("本地记录保存失败，钉住未生效，请重试", "Failed to save history; pin did not take effect."));
             return;
         }
-        _shelf?.Notify(photo.Item.IsPinned ? "已钉住，定时移出和清理都会跳过这张照片" : "已取消钉住");
+        _shelf?.Notify(photo.Item.IsPinned
+            ? UiStrings.T("已钉住，定时移出和清理都会跳过此文件", "Pinned — skipped by auto-dismiss and auto-recycle")
+            : UiStrings.T("已取消钉住", "Unpinned"));
     }
 
     internal async Task Remove(PhotoViewModel[] photos, bool recycle)
@@ -645,8 +778,8 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             if (!_sessionLoadedForActiveDirectory && !TryRecoverSessionForActiveDirectory(out bool ioLocked))
             {
                 _shelf?.Notify(ioLocked
-                    ? "本地记录文件正被占用，移出未生效，请稍后重试"
-                    : "本地记录暂未就绪，移出未生效，请重试");
+                    ? UiStrings.T("本地记录文件正被占用，移出未生效，请稍后重试", "Shelf history is in use; remove did not take effect.")
+                    : UiStrings.T("本地记录暂未就绪，移出未生效，请重试", "Shelf history is not ready; remove did not take effect."));
                 return;
             }
             selected = selected.Where(_session.Contains).ToArray();
@@ -655,13 +788,13 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             // Commit the proposed snapshot before changing rows or revoking in-memory eligibility.
             if (!FlushSessionSnapshotSynchronously(paths))
             {
-                _shelf?.Notify("本地记录保存失败，移出未生效，请重试");
+                _shelf?.Notify(UiStrings.T("本地记录保存失败，移出未生效，请重试", "Failed to save history; remove did not take effect."));
                 return;
             }
             foreach (var path in paths) _hiddenRecycleItems.Remove(path);
             _session.Remove(selected);
             Refresh();
-            _shelf?.Notify("已移出架子，原图保留在接收文件夹");
+            _shelf?.Notify(UiStrings.T("已移出架子，原文件保留在接收文件夹", "Removed from shelf — original files kept"));
             return;
         }
         var token = _lifetime.Token;
@@ -694,13 +827,13 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         PersistSessionSnapshot();
         string message;
         if (removed.Count == photos.Length && alreadyGoneCount == 0)
-            message = "已移入 Windows 回收站";
+            message = UiStrings.T("已移入 Windows 回收站", "Moved to Windows Recycle Bin");
         else if (removed.Count == photos.Length && recycledCount == 0)
-            message = "原图已不在原位置（可能被其他工具移走），已从架子移出";
+            message = UiStrings.T("原文件已不在原位置（可能被其他工具移走），已从架子移出", "Original files were already moved — removed from shelf");
         else if (removed.Count == photos.Length)
-            message = $"已将 {recycledCount} 张移入回收站，其余原图已不在原位置";
+            message = UiStrings.T($"已将 {recycledCount} 项移入回收站，其余原文件已不在原位置", $"Recycled {recycledCount} item(s); others were already moved");
         else
-            message = "部分原图正被占用或无法移入回收站，已保留";
+            message = UiStrings.T("部分原文件正被占用或无法移入回收站，已保留", "Some files are in use and could not be recycled");
         Refresh();
         _shelf?.Notify(message);
     }
