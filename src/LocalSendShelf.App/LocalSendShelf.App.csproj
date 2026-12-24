@@ -10,7 +10,7 @@
     <RootNamespace>LocalSendShelfHost</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\LocalSendShelf.ico</ApplicationIcon>
-    <Version>0.3.1</Version>
+    <Version>0.4.0</Version>
     <Product>LocalSend Shelf</Product>
   </PropertyGroup>
   <ItemGroup>
@@ -18,6 +18,8 @@
     <Content Include="..\..\THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\licenses\dotnet-LICENSE.txt" Link="licenses\dotnet-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\licenses\Openize.HEIC-LICENSE.txt" Link="licenses\Openize.HEIC-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\licenses\MetadataExtractor-LICENSE.txt" Link="licenses\MetadataExtractor-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\licenses\XmpCore-LICENSE.txt" Link="licenses\XmpCore-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LocalSendShelf.Core\LocalSendShelf.Core.csproj" />
