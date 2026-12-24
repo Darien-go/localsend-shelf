@@ -237,9 +237,12 @@ public sealed class ImagePipelineServiceTests : IDisposable
         // Synthetic 128x64 Coral RGB fixture encoded with libheif.
         File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), path);
         string jpeg = await _service.EnsureCompatibleFileAsync(path, requested);
-        Assert.Equal(Path.Combine(Cache, "converted"), Path.GetDirectoryName(jpeg));
-        Assert.StartsWith("旅途 01_", Path.GetFileName(jpeg));
-        Assert.Equal(".jpg", Path.GetExtension(jpeg));
+
+        string hashDir = Path.GetDirectoryName(jpeg)!;
+        Assert.Equal(Path.Combine(Cache, "converted"), Path.GetDirectoryName(hashDir));
+        Assert.Equal(32, Path.GetFileName(hashDir).Length);
+        Assert.True(Path.GetFileName(hashDir).All(Uri.IsHexDigit));
+        Assert.Equal("旅途 01.jpg", Path.GetFileName(jpeg));
 
         var (format, width, height, hasSrgb) = InspectEncodedImage(File.ReadAllBytes(jpeg));
         Assert.Equal("jpeg", format);
@@ -698,8 +701,9 @@ public sealed class ImagePipelineServiceTests : IDisposable
         Assert.Equal((64, 32), (thumbW, thumbH));
         Assert.True(thumbSrgb);
 
-        string[] convertedFiles = Directory.GetFiles(Path.Combine(Cache, "converted"), "*.jpg");
+        string[] convertedFiles = Directory.GetFiles(Path.Combine(Cache, "converted"), "*.jpg", SearchOption.AllDirectories);
         Assert.Single(convertedFiles);
+        Assert.Equal("warmup-photo.jpg", Path.GetFileName(convertedFiles[0]));
 
         // Lock the original HEIC exclusively: EnsureCompatibleFileAsync must hit the warmed-up disk cache
         // without opening or decoding the source HEIC file again.
@@ -721,7 +725,7 @@ public sealed class ImagePipelineServiceTests : IDisposable
 
         Assert.Equal((320, 240), (thumb.OriginalWidth, thumb.OriginalHeight));
         Assert.True(File.Exists(thumb.ThumbnailPath));
-        Assert.Empty(Directory.GetFiles(Path.Combine(Cache, "converted")));
+        Assert.Empty(Directory.GetFiles(Path.Combine(Cache, "converted"), "*", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -843,22 +847,324 @@ public sealed class ImagePipelineServiceTests : IDisposable
         string compatiblePath = await fallbackService.EnsureCompatibleFileAsync(heicPath, 92);
         Assert.True(File.Exists(compatiblePath));
 
-        string fileName = Path.GetFileNameWithoutExtension(compatiblePath);
-        int lastUnderscore = fileName.LastIndexOf('_');
-        Assert.True(lastUnderscore > 0);
-        string truncatedStem = fileName[..lastUnderscore];
-        string hashPart = fileName[(lastUnderscore + 1)..];
+        string hashDir = Path.GetDirectoryName(compatiblePath)!;
+        Assert.Equal(Path.Combine(Cache, "converted"), Path.GetDirectoryName(hashDir));
+        Assert.Equal(32, Path.GetFileName(hashDir).Length);
+        Assert.True(Path.GetFileName(hashDir).All(Uri.IsHexDigit));
 
-        Assert.Equal(32, hashPart.Length);
+        string truncatedStem = Path.GetFileNameWithoutExtension(compatiblePath);
         Assert.Equal(79, truncatedStem.Length);
         Assert.Equal(new string('旅', 79), truncatedStem);
         Assert.DoesNotContain(truncatedStem, char.IsSurrogate);
-        Assert.True(Path.GetFileName(compatiblePath).Length <= 80 + 1 + 32 + 4);
+        Assert.Equal(new string('旅', 79) + ".jpg", Path.GetFileName(compatiblePath));
+        Assert.True(Path.GetFileName(compatiblePath).Length <= 80 + 4);
 
         var (fmt, w, h, hasSrgb) = InspectEncodedImage(File.ReadAllBytes(compatiblePath));
         Assert.Equal("jpeg", fmt);
         Assert.Equal((128, 64), (w, h));
         Assert.True(hasSrgb);
+    }
+
+    [Fact]
+    public async Task CompatibleFile_UsesCleanFileNameInHashSubdirectory_WithoutNameCollisions()
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+        string dirA = Directory.CreateDirectory(Path.Combine(_sandbox.FullName, "folderA")).FullName;
+        string dirB = Directory.CreateDirectory(Path.Combine(_sandbox.FullName, "folderB")).FullName;
+        string heicA = Path.Combine(dirA, "IMG_1024.HEIC");
+        string heicB = Path.Combine(dirB, "IMG_1024.HEIC");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), heicA);
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), heicB);
+
+        string jpgA = await fallbackService.EnsureCompatibleFileAsync(heicA, 92);
+        string jpgB = await fallbackService.EnsureCompatibleFileAsync(heicB, 92);
+
+        Assert.NotEqual(jpgA, jpgB);
+        Assert.Equal("IMG_1024.jpg", Path.GetFileName(jpgA));
+        Assert.Equal("IMG_1024.jpg", Path.GetFileName(jpgB));
+        Assert.NotEqual(Path.GetDirectoryName(jpgA), Path.GetDirectoryName(jpgB));
+        Assert.Equal(Path.Combine(Cache, "converted"), Path.GetDirectoryName(Path.GetDirectoryName(jpgA)!));
+        Assert.Equal(Path.Combine(Cache, "converted"), Path.GetDirectoryName(Path.GetDirectoryName(jpgB)!));
+
+        Assert.Equal("image", ImagePipelineService.SanitizeCompatibleStem(""));
+        Assert.Equal("image", ImagePipelineService.SanitizeCompatibleStem("   ...   "));
+        Assert.Equal("_CON", ImagePipelineService.SanitizeCompatibleStem("CON"));
+        Assert.Equal("a_b_c", ImagePipelineService.SanitizeCompatibleStem("a:b*c"));
+    }
+
+    [Fact]
+    public async Task Purge_RecursivelyEvictsConvertedSubdirectoriesAndShellIcons_PrunesEmptyDirs_AndSkipsReparsePoints()
+    {
+        string expiredHashDir = Path.Combine(Cache, "converted", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        string lruHashDir = Path.Combine(Cache, "converted", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+        string keepHashDir = Path.Combine(Cache, "converted", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
+        string foreignFileDir = Path.Combine(Cache, "converted", "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
+
+        string expiredConverted = CreateEntry(Path.Combine("converted", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "IMG_0001.jpg");
+        string orphanTmp = CreateEntry(Path.Combine("converted", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "stale.tmp");
+        string lruConverted = CreateEntry(Path.Combine("converted", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"), "IMG_0002.jpg");
+        string freshConverted = CreateEntry(Path.Combine("converted", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"), "IMG_0003.jpg");
+        string foreignNote = CreateEntry(Path.Combine("converted", "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"), "user.txt");
+        string expiredIcon = CreateEntry("shell-icons", "old-icon.png");
+        string freshIcon = CreateEntry("shell-icons", "fresh-icon.png");
+        string orphanIconTmp = CreateEntry("shell-icons", "icon.tmp");
+
+        var now = DateTime.UtcNow;
+        File.SetLastWriteTimeUtc(expiredConverted, now.AddDays(-2));
+        File.SetLastWriteTimeUtc(expiredIcon, now.AddDays(-2));
+        File.SetLastAccessTimeUtc(lruConverted, now.AddHours(-3));
+        File.SetLastAccessTimeUtc(freshConverted, now.AddHours(-1));
+        File.SetLastAccessTimeUtc(freshIcon, now.AddMinutes(-30));
+
+        // Create a real NTFS directory junction inside converted\ pointing outside the cache.
+        string outsideTargetDir = Directory.CreateDirectory(Path.Combine(_sandbox.FullName, "outside-target")).FullName;
+        string outsideExpiredJpg = Path.Combine(outsideTargetDir, "do-not-delete.jpg");
+        File.WriteAllBytes(outsideExpiredJpg, new byte[10]);
+        File.SetLastWriteTimeUtc(outsideExpiredJpg, now.AddDays(-5));
+
+        string junctionPath = Path.Combine(Cache, "converted", "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE");
+        CreateDirectoryJunction(junctionPath, outsideTargetDir);
+        try
+        {
+            Assert.True(new DirectoryInfo(junctionPath).Attributes.HasFlag(FileAttributes.ReparsePoint));
+
+            // CacheFiles.WriteBytes must also refuse to traverse a reparse-point parent directory.
+            string writeThroughJunction = Path.Combine(junctionPath, "escape.jpg");
+            Assert.Throws<IOException>(() => CacheFiles.WriteBytes([1, 2, 3], writeThroughJunction, CancellationToken.None));
+            Assert.False(File.Exists(Path.Combine(outsideTargetDir, "escape.jpg")));
+
+            // Budget of 20 bytes retains freshConverted (10B) + freshIcon (10B) and LRU-evicts lruConverted (10B).
+            await _service.PurgeExpiredCacheAsync(20, TimeSpan.FromDays(1));
+
+            Assert.False(File.Exists(expiredConverted));
+            Assert.False(File.Exists(orphanTmp));
+            Assert.False(File.Exists(lruConverted));
+            Assert.False(File.Exists(expiredIcon));
+            Assert.False(File.Exists(orphanIconTmp));
+
+            // Emptied converted\{hash} subdirectories are pruned automatically.
+            Assert.False(Directory.Exists(expiredHashDir));
+            Assert.False(Directory.Exists(lruHashDir));
+
+            // Retained files, foreign files, and the external junction target remain completely untouched.
+            Assert.True(File.Exists(freshConverted));
+            Assert.True(Directory.Exists(keepHashDir));
+            Assert.True(File.Exists(foreignNote));
+            Assert.True(Directory.Exists(foreignFileDir));
+            Assert.True(File.Exists(freshIcon));
+            Assert.True(Directory.Exists(junctionPath));
+            Assert.True(File.Exists(outsideExpiredJpg));
+        }
+        finally
+        {
+            // Detach the NTFS junction before sandbox recursive cleanup.
+            if (Directory.Exists(junctionPath))
+                Directory.Delete(junctionPath, recursive: false);
+        }
+    }
+
+    [Fact]
+    public async Task GetOrCreateThumbnailAndWarmup_WithEmbeddedThumbnail_UsesFastPathWithoutFullDecode()
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+
+        // Case 1: Valid 256x128 grid primary + 128x64 embedded 'thmb' thumbnail.
+        // Thumbnail warmup must take the fast 'thmb' path and leave converted\ empty for UI's background queue.
+        string validPath = Path.Combine(_sandbox.FullName, "iphone-with-thmb.heic");
+        File.WriteAllBytes(validPath, CreateHeicWithEmbeddedThumbnail(corruptPrimaryPixels: false));
+
+        var thumb = await fallbackService.GetOrCreateThumbnailAndWarmupAsync(validPath, maxPixelSize: 64, compatibleJpegQuality: 92);
+        Assert.True(thumb.UsedFallbackDecoder);
+        Assert.Equal((256, 128), (thumb.OriginalWidth, thumb.OriginalHeight));
+        var (thumbFmt, thumbW, thumbH, thumbSrgb) = InspectEncodedImage(File.ReadAllBytes(thumb.ThumbnailPath));
+        Assert.Equal("jpeg", thumbFmt);
+        Assert.Equal((64, 32), (thumbW, thumbH));
+        Assert.True(thumbSrgb);
+        Assert.Empty(Directory.GetFiles(Path.Combine(Cache, "converted"), "*", SearchOption.AllDirectories));
+
+        // Later explicit EnsureCompatibleFileAsync decodes the 256x128 primary into converted\{hash}\{name}.jpg.
+        string compatiblePath = await fallbackService.EnsureCompatibleFileAsync(validPath, 92);
+        Assert.Equal("iphone-with-thmb.jpg", Path.GetFileName(compatiblePath));
+        var (compFmt, compW, compH, compSrgb) = InspectEncodedImage(File.ReadAllBytes(compatiblePath));
+        Assert.Equal("jpeg", compFmt);
+        Assert.Equal((256, 128), (compW, compH));
+        Assert.True(compSrgb);
+
+        // Case 2: Primary frame payload is intentionally corrupted while embedded 'thmb' is valid.
+        // Fast path succeeds without ever touching the primary H.265 stream; full compatible decode fails.
+        string corruptPrimaryPath = Path.Combine(_sandbox.FullName, "corrupt-primary-valid-thmb.heic");
+        File.WriteAllBytes(corruptPrimaryPath, CreateHeicWithEmbeddedThumbnail(corruptPrimaryPixels: true));
+
+        var fastThumb = await fallbackService.GetOrCreateThumbnailAndWarmupAsync(corruptPrimaryPath, maxPixelSize: 64, compatibleJpegQuality: 92);
+        Assert.True(fastThumb.UsedFallbackDecoder);
+        Assert.Equal((256, 128), (fastThumb.OriginalWidth, fastThumb.OriginalHeight));
+        var (_, fastW, fastH, _) = InspectEncodedImage(File.ReadAllBytes(fastThumb.ThumbnailPath));
+        Assert.Equal((64, 32), (fastW, fastH));
+        Assert.Empty(Directory.GetFiles(Path.Combine(Cache, "converted"), "corrupt-primary-valid-thmb.jpg", SearchOption.AllDirectories));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fallbackService.EnsureCompatibleFileAsync(corruptPrimaryPath, 92));
+    }
+
+    [Fact]
+    public async Task GetOrCreateThumbnailAndWarmup_WhenFullResWarmupSlotsBusy_ReturnsThumbnailWithoutStallingOrLeaking()
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+        string heicPath = Path.Combine(_sandbox.FullName, "slot-busy.heic");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), heicPath);
+
+        int acquired = 0;
+        while (ImagePipelineService.FullResWarmupSlots.Wait(0))
+            acquired++;
+        Assert.Equal(ImagePipelineService.MaxConcurrentFullResWarmups, acquired);
+
+        try
+        {
+            // Even when all full-res warmup slots are occupied, thumbnail generation must not block or deadlock;
+            // it returns the scaled thumbnail immediately without retaining an extra full-res bitmap.
+            var thumb = await fallbackService.GetOrCreateThumbnailAndWarmupAsync(heicPath, 64, 92);
+            Assert.True(thumb.UsedFallbackDecoder);
+            Assert.Equal((128, 64), (thumb.OriginalWidth, thumb.OriginalHeight));
+            Assert.True(File.Exists(thumb.ThumbnailPath));
+            Assert.Empty(Directory.GetFiles(Path.Combine(Cache, "converted"), "*", SearchOption.AllDirectories));
+        }
+        finally
+        {
+            ImagePipelineService.FullResWarmupSlots.Release(acquired);
+        }
+
+        Assert.Equal(ImagePipelineService.MaxConcurrentFullResWarmups, ImagePipelineService.FullResWarmupSlots.CurrentCount);
+    }
+
+    [Theory]
+    [InlineData((byte)0, 1u, 10u, 11u)]
+    [InlineData((byte)1, 0x0001_0001u, 0x0001_0010u, 0x0001_0011u)]
+    public void HeicFallbackDecoder_GridPrimaryWithoutDirectColr_InheritsTileDisplayP3ViaIrefDimg(
+        byte irefVersion,
+        uint primaryGridId,
+        uint firstTileWithoutColr,
+        uint secondTileWithP3)
+    {
+        byte[] pitmBox = BuildPitmBox(irefVersion, primaryGridId);
+        byte[] irefBox = BuildIrefDimgBox(irefVersion, primaryGridId, [firstTileWithoutColr, secondTileWithP3]);
+        byte[] p3Nclx = BuildColrNclxBox(
+            HeicFallbackDecoder.ColourPrimariesDisplayP3,
+            HeicFallbackDecoder.TransferSrgb,
+            matrixCoefficients: 6,
+            fullRange: true);
+        byte[] ipcoBox = BuildBox("ipco", p3Nclx);
+        // Primary grid has no direct colr; first tile has no colr; second tile owns property 1 (Display P3 nclx).
+        byte[] ipmaBox = BuildIpmaBox(irefVersion, [(secondTileWithP3, [1])]);
+        byte[] iprpBox = BuildBox("iprp", [.. ipcoBox, .. ipmaBox]);
+        byte[] metaBox = BuildFullBox("meta", version: 0, flags: 0, [.. pitmBox, .. irefBox, .. iprpBox]);
+
+        using var ms = new MemoryStream(metaBox);
+        var colorInfo = HeicFallbackDecoder.TryExtractColorInfo(ms);
+        Assert.Null(colorInfo.IccProfile);
+        Assert.Equal(HeicFallbackDecoder.ColourPrimariesDisplayP3, colorInfo.NclxColourPrimaries);
+        Assert.Equal(HeicFallbackDecoder.TransferSrgb, colorInfo.NclxTransferCharacteristics);
+        Assert.Equal((ushort)6, colorInfo.NclxMatrixCoefficients);
+        Assert.True(colorInfo.NclxFullRange);
+        Assert.True(colorInfo.IsDisplayP3);
+    }
+
+    [Fact]
+    public void HeicFallbackDecoder_PrimaryDirectColr_TakesPrecedenceOverIrefDimgTileColr()
+    {
+        byte[] primaryIcc = CreateAppleRgbIccProfile();
+        byte[] pitmBox = BuildPitmBox(version: 0, itemId: 1);
+        byte[] irefBox = BuildIrefDimgBox(version: 0, fromItemId: 1, toItemIds: [2]);
+
+        byte[] p3Nclx = BuildColrNclxBox(HeicFallbackDecoder.ColourPrimariesDisplayP3, HeicFallbackDecoder.TransferSrgb, 6, true);
+        byte[] appleColr = BuildColrIccBox("prof", primaryIcc);
+        byte[] ipcoBox = BuildBox("ipco", [.. p3Nclx, .. appleColr]);
+
+        // Tile 2 owns prop 1 (Display P3 nclx); primary item 1 directly owns prop 2 (AppleRGB ICC).
+        byte[] ipmaBox = BuildIpmaBox(version: 0, [(2u, [1]), (1u, [2])]);
+        byte[] iprpBox = BuildBox("iprp", [.. ipcoBox, .. ipmaBox]);
+        byte[] metaBox = BuildFullBox("meta", version: 0, flags: 0, [.. pitmBox, .. irefBox, .. iprpBox]);
+
+        using var ms = new MemoryStream(metaBox);
+        var colorInfo = HeicFallbackDecoder.TryExtractColorInfo(ms);
+        Assert.Equal(primaryIcc, colorInfo.IccProfile);
+        Assert.False(colorInfo.IsDisplayP3);
+    }
+
+    [Theory]
+    [InlineData(HeicFallbackDecoder.TransferBt709, true)]
+    [InlineData(HeicFallbackDecoder.TransferSmpte170M, true)]
+    [InlineData(HeicFallbackDecoder.TransferSrgb, true)]
+    [InlineData(HeicFallbackDecoder.TransferBt2020_10Bit, true)]
+    [InlineData(HeicFallbackDecoder.TransferBt2020_12Bit, true)]
+    [InlineData(HeicFallbackDecoder.TransferPq, false)]
+    [InlineData(HeicFallbackDecoder.TransferHlg, false)]
+    [InlineData((ushort)2, false)]
+    public async Task HeicFallbackDecoder_NclxTransferValidation_OnlyAppliesSdrMatrixToSdrDisplayP3(
+        ushort transferCharacteristics,
+        bool expectSdrP3Conversion)
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+        byte[] heicBytes = CreateCoralHeicWithNclx(
+            HeicFallbackDecoder.ColourPrimariesDisplayP3,
+            transferCharacteristics);
+
+        using (var ms = new MemoryStream(heicBytes))
+        {
+            var info = HeicFallbackDecoder.TryExtractColorInfo(ms);
+            Assert.Equal(HeicFallbackDecoder.ColourPrimariesDisplayP3, info.NclxColourPrimaries);
+            Assert.Equal(transferCharacteristics, info.NclxTransferCharacteristics);
+            Assert.Equal(expectSdrP3Conversion, info.IsDisplayP3);
+        }
+
+        string plainPath = Path.Combine(_sandbox.FullName, $"plain-tc-{transferCharacteristics}.heic");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), plainPath);
+        string testPath = Path.Combine(_sandbox.FullName, $"p3-tc-{transferCharacteristics}.heic");
+        File.WriteAllBytes(testPath, heicBytes);
+
+        byte[] plainPng = await fallbackService.RenderClipboardPngBytesAsync(plainPath);
+        byte[] testPng = await fallbackService.RenderClipboardPngBytesAsync(testPath);
+        var (pr, pg, pb) = SamplePixelRgb(plainPng, 64, 32);
+        var (tr, tg, tb) = SamplePixelRgb(testPng, 64, 32);
+
+        if (expectSdrP3Conversion)
+        {
+            Assert.True(tr >= 245 && tg <= pg - 5 && tb <= pb - 10,
+                $"Expected SDR transfer={transferCharacteristics} to convert Display P3->sRGB: plain=({pr},{pg},{pb}), actual=({tr},{tg},{tb})");
+        }
+        else
+        {
+            Assert.Equal((pr, pg, pb), (tr, tg, tb));
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    [InlineData(6)]
+    public void HeicFallbackDecoder_TruncatedNclxAndMalformedIref_SkipSafelyWithoutThrowing(int nclxPayloadLength)
+    {
+        byte[] fullNclxPayload = [0x00, 0x0C, 0x00, 0x0D, 0x00, 0x06, 0x80];
+        byte[] colrPayload = new byte[4 + nclxPayloadLength];
+        "nclx"u8.CopyTo(colrPayload);
+        fullNclxPayload.AsSpan(0, nclxPayloadLength).CopyTo(colrPayload.AsSpan(4));
+
+        byte[] pitmBox = BuildPitmBox(version: 0, itemId: 1);
+        byte[] colrBox = BuildBox("colr", colrPayload);
+        byte[] ipcoBox = BuildBox("ipco", colrBox);
+        byte[] ipmaBox = BuildIpmaBox(version: 0, [(1u, [1])]);
+        byte[] iprpBox = BuildBox("iprp", [.. ipcoBox, .. ipmaBox]);
+
+        // Also include a malformed truncated iref box claiming 500 dimg targets with only 1 byte of payload.
+        byte[] badDimg = BuildBox("dimg", [0x00, 0x01, 0x01, 0xF4, 0x00]);
+        byte[] badIref = BuildFullBox("iref", version: 0, flags: 0, badDimg);
+
+        byte[] metaBox = BuildFullBox("meta", version: 0, flags: 0, [.. pitmBox, .. badIref, .. iprpBox]);
+
+        using var ms = new MemoryStream(metaBox);
+        var info = HeicFallbackDecoder.TryExtractColorInfo(ms);
+        Assert.False(info.HasColorInfo);
+        Assert.False(info.IsDisplayP3);
+        Assert.Null(info.NclxColourPrimaries);
+        Assert.Null(info.NclxTransferCharacteristics);
     }
 
     private string CreateEntry(string directory, string name)
@@ -1315,13 +1621,225 @@ public sealed class ImagePipelineServiceTests : IDisposable
     }
 
     private static byte[] CreateCoralHeicWithNclxPrimaries(ushort colourPrimaries)
+        => CreateCoralHeicWithNclx(colourPrimaries, HeicFallbackDecoder.TransferSrgb);
+
+    private static byte[] CreateCoralHeicWithNclx(ushort colourPrimaries, ushort transferCharacteristics)
     {
         byte[] heic = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "coral.heic"));
         int colrIdx = heic.AsSpan().IndexOf("colr"u8) - 4;
         Assert.True(colrIdx >= 0);
         Assert.Equal("nclx", Encoding.ASCII.GetString(heic, colrIdx + 8, 4));
         BinaryPrimitives.WriteUInt16BigEndian(heic.AsSpan(colrIdx + 12, 2), colourPrimaries);
+        BinaryPrimitives.WriteUInt16BigEndian(heic.AsSpan(colrIdx + 14, 2), transferCharacteristics);
         return heic;
+    }
+
+    private static byte[] CreateHeicWithEmbeddedThumbnail(bool corruptPrimaryPixels)
+    {
+        byte[] coral = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "coral.heic"));
+
+        // Reuse the exact ftyp, hdlr, hvcC, colr, pixi, and 128x64 HEVC mdat payload from coral.heic.
+        byte[] ftypBox = coral[..0x1C];
+        byte[] hdlrBox = coral[0x28..0x49];
+        byte[] hvcCBox = coral[0xAC..0x124];
+        byte[] colrBox = coral[0x124..0x137];
+        byte[] pixiBox = coral[0x14B..0x15B];
+        byte[] coralMdatPayload = coral[0x17A..]; // 35 bytes valid 128x64 HEVC frame
+
+        // Primary item 1: 256x128 'grid' (2x2 tiles of item 2), or corrupted 'hvc1' when corruptPrimaryPixels is true.
+        // Thumbnail item 2: 128x64 'hvc1' using valid coralMdatPayload, linked via iref 'thmb' (2 -> 1).
+        byte[] primaryPayload = corruptPrimaryPixels
+            ? [0x00, 0x00, 0x00, 0x04, 0xFF, 0xFF, 0xFF, 0xFF]
+            : [0x00, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x80]; // grid v0, 2 rows x 2 cols, 256x128
+
+        byte[] infe1 = BuildFullBox("infe", version: 2, flags: 0,
+        [
+            0x00, 0x01, 0x00, 0x00,
+            ..(corruptPrimaryPixels ? "hvc1"u8.ToArray() : "grid"u8.ToArray()),
+            0x00
+        ]);
+        byte[] infe2 = BuildFullBox("infe", version: 2, flags: 0,
+        [
+            0x00, 0x02, 0x00, 0x00,
+            (byte)'h', (byte)'v', (byte)'c', (byte)'1',
+            0x00
+        ]);
+        byte[] iinfBox = BuildFullBox("iinf", version: 0, flags: 0, [0x00, 0x02, .. infe1, .. infe2]);
+        byte[] pitmBox = BuildPitmBox(version: 0, itemId: 1);
+
+        var irefChildren = new List<byte>();
+        if (!corruptPrimaryPixels)
+            irefChildren.AddRange(BuildBox("dimg", [0x00, 0x01, 0x00, 0x04, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00, 0x02]));
+        irefChildren.AddRange(BuildBox("thmb", [0x00, 0x02, 0x00, 0x01, 0x00, 0x01]));
+        byte[] irefBox = BuildFullBox("iref", version: 0, flags: 0, [.. irefChildren]);
+
+        byte[] ispe256x128 = BuildFullBox("ispe", version: 0, flags: 0,
+            [0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80]);
+        byte[] ispe128x64 = BuildFullBox("ispe", version: 0, flags: 0,
+            [0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x40]);
+
+        // ipco properties: 1=hvcC, 2=colr, 3=ispe(256x128), 4=ispe(128x64), 5=pixi
+        byte[] ipcoBox = BuildBox("ipco", [.. hvcCBox, .. colrBox, .. ispe256x128, .. ispe128x64, .. pixiBox]);
+        byte[] ipmaBox = corruptPrimaryPixels
+            ? BuildIpmaBox(version: 0, [(1u, [1, 2, 3, 5]), (2u, [1, 2, 4, 5])], essentialIndices: [1])
+            : BuildIpmaBox(version: 0, [(1u, [3, 5]), (2u, [1, 2, 4, 5])], essentialIndices: [1]);
+        byte[] iprpBox = BuildBox("iprp", [.. ipcoBox, .. ipmaBox]);
+
+        // Build iloc v1: item 1 ('grid') uses construction_method=1 (idat) when valid, or 0 (mdat) when corrupted;
+        // item 2 ('hvc1' thumbnail/tile) uses construction_method=0 (mdat).
+        static byte[] BuildIlocV1(
+            ushort item1Method,
+            uint item1Offset,
+            uint item1Len,
+            uint item2Offset,
+            uint item2Len)
+        {
+            // 2 bytes sizes + 2 bytes item_count + 2 items * (2 id + 2 method + 2 dref + 4 base + 2 extCount + 4 extOff + 4 extLen)
+            byte[] payload = new byte[4 + 20 * 2];
+            payload[0] = 0x44; // offset_size=4, length_size=4
+            payload[1] = 0x40; // base_offset_size=4, index_size=0
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(2, 2), 2); // item_count = 2
+
+            int p = 4;
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(p, 2), 1); p += 2;
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(p, 2), item1Method); p += 2;
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(p, 2), 0); p += 2; // data_ref_idx
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(p, 4), item1Offset); p += 4;
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(p, 2), 1); p += 2; // extent_count
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(p, 4), 0); p += 4; // extent_offset
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(p, 4), item1Len); p += 4;
+
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(p, 2), 2); p += 2;
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(p, 2), 0); p += 2; // file_offset (mdat)
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(p, 2), 0); p += 2;
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(p, 4), item2Offset); p += 4;
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(p, 2), 1); p += 2;
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(p, 4), 0); p += 4;
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(p, 4), item2Len);
+            return BuildFullBox("iloc", version: 1, flags: 0, payload);
+        }
+
+        ushort item1Method = corruptPrimaryPixels ? (ushort)0 : (ushort)1;
+        byte[] idatBox = corruptPrimaryPixels ? [] : BuildBox("idat", primaryPayload);
+        byte[] mdatPayload = corruptPrimaryPixels ? [.. primaryPayload, .. coralMdatPayload] : coralMdatPayload;
+
+        byte[] dummyIloc = BuildIlocV1(item1Method, 0, (uint)primaryPayload.Length, 0, (uint)coralMdatPayload.Length);
+        byte[] dummyMeta = BuildFullBox("meta", version: 0, flags: 0,
+            [.. hdlrBox, .. dummyIloc, .. iinfBox, .. pitmBox, .. irefBox, .. iprpBox, .. idatBox]);
+
+        uint mdatDataStart = (uint)(ftypBox.Length + dummyMeta.Length + 8);
+        uint item1Offset = corruptPrimaryPixels ? mdatDataStart : 0u;
+        uint item2Offset = corruptPrimaryPixels ? mdatDataStart + (uint)primaryPayload.Length : mdatDataStart;
+
+        byte[] ilocBox = BuildIlocV1(item1Method, item1Offset, (uint)primaryPayload.Length, item2Offset, (uint)coralMdatPayload.Length);
+        byte[] metaBox = BuildFullBox("meta", version: 0, flags: 0,
+            [.. hdlrBox, .. ilocBox, .. iinfBox, .. pitmBox, .. irefBox, .. iprpBox, .. idatBox]);
+        byte[] mdatBox = BuildBox("mdat", mdatPayload);
+
+        return [.. ftypBox, .. metaBox, .. mdatBox];
+    }
+
+    private static void CreateDirectoryJunction(string junctionPath, string targetPath)
+    {
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetPath}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        });
+        Assert.NotNull(process);
+        process!.WaitForExit(5000);
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    private static byte[] BuildPitmBox(byte version, uint itemId)
+    {
+        if (version == 0)
+        {
+            byte[] payload = new byte[2];
+            BinaryPrimitives.WriteUInt16BigEndian(payload, (ushort)itemId);
+            return BuildFullBox("pitm", version: 0, flags: 0, payload);
+        }
+
+        byte[] payload32 = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(payload32, itemId);
+        return BuildFullBox("pitm", version: 1, flags: 0, payload32);
+    }
+
+    private static byte[] BuildIrefDimgBox(byte version, uint fromItemId, uint[] toItemIds)
+    {
+        int idBytes = version == 0 ? 2 : 4;
+        byte[] dimgPayload = new byte[idBytes + 2 + toItemIds.Length * idBytes];
+        int p = 0;
+        if (version == 0)
+            BinaryPrimitives.WriteUInt16BigEndian(dimgPayload.AsSpan(p, 2), (ushort)fromItemId);
+        else
+            BinaryPrimitives.WriteUInt32BigEndian(dimgPayload.AsSpan(p, 4), fromItemId);
+        p += idBytes;
+
+        BinaryPrimitives.WriteUInt16BigEndian(dimgPayload.AsSpan(p, 2), (ushort)toItemIds.Length);
+        p += 2;
+
+        foreach (uint toId in toItemIds)
+        {
+            if (version == 0)
+                BinaryPrimitives.WriteUInt16BigEndian(dimgPayload.AsSpan(p, 2), (ushort)toId);
+            else
+                BinaryPrimitives.WriteUInt32BigEndian(dimgPayload.AsSpan(p, 4), toId);
+            p += idBytes;
+        }
+
+        return BuildFullBox("iref", version, flags: 0, BuildBox("dimg", dimgPayload));
+    }
+
+    private static byte[] BuildColrNclxBox(ushort primaries, ushort transfer, ushort matrixCoefficients, bool fullRange)
+    {
+        byte[] payload = new byte[11];
+        "nclx"u8.CopyTo(payload);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(4, 2), primaries);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(6, 2), transfer);
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(8, 2), matrixCoefficients);
+        payload[10] = fullRange ? (byte)0x80 : (byte)0x00;
+        return BuildBox("colr", payload);
+    }
+
+    private static byte[] BuildIpmaBox(byte version, (uint ItemId, int[] PropIndices)[] entries, int[]? essentialIndices = null)
+    {
+        var essential = essentialIndices is null ? null : new HashSet<int>(essentialIndices);
+        var buf = new List<byte>();
+        Span<byte> tmp4 = stackalloc byte[4];
+        Span<byte> tmp2 = stackalloc byte[2];
+
+        BinaryPrimitives.WriteUInt32BigEndian(tmp4, (uint)entries.Length);
+        buf.AddRange(tmp4);
+
+        foreach (var (itemId, props) in entries)
+        {
+            if (version == 0)
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(tmp2, (ushort)itemId);
+                buf.AddRange(tmp2);
+            }
+            else
+            {
+                BinaryPrimitives.WriteUInt32BigEndian(tmp4, itemId);
+                buf.AddRange(tmp4);
+            }
+
+            buf.Add((byte)props.Length);
+            foreach (int propIndex in props)
+            {
+                byte encoded = (byte)(propIndex & 0x7F);
+                if (essential?.Contains(propIndex) == true)
+                    encoded |= 0x80;
+                buf.Add(encoded);
+            }
+        }
+
+        return BuildFullBox("ipma", version, flags: 0, [.. buf]);
     }
 
     private static byte[] CreateMinimalHeicMetaWithPitmV1AndIpma15Bit(

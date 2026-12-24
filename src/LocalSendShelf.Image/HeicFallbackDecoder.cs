@@ -20,6 +20,8 @@ internal static class HeicFallbackDecoder
     private const int MaxIccProfileBytes = 16 * 1024 * 1024;
     private const uint BoxMeta = 0x6D657461; // 'meta'
     private const uint BoxPitm = 0x7069746D; // 'pitm'
+    private const uint BoxIref = 0x69726566; // 'iref'
+    private const uint BoxDimg = 0x64696D67; // 'dimg'
     private const uint BoxIprp = 0x69707270; // 'iprp'
     private const uint BoxIpco = 0x6970636F; // 'ipco'
     private const uint BoxIpma = 0x69706D61; // 'ipma'
@@ -28,6 +30,13 @@ internal static class HeicFallbackDecoder
     private const uint ColourTypeProf = 0x70726F66; // 'prof'
     private const uint ColourTypeNclx = 0x6E636C78; // 'nclx'
     internal const ushort ColourPrimariesDisplayP3 = 12;
+    internal const ushort TransferBt709 = 1;
+    internal const ushort TransferSmpte170M = 6;
+    internal const ushort TransferSrgb = 13;
+    internal const ushort TransferBt2020_10Bit = 14;
+    internal const ushort TransferBt2020_12Bit = 15;
+    internal const ushort TransferPq = 16;
+    internal const ushort TransferHlg = 18;
 
     // Exact linear Display P3 (D65) -> sRGB (D65) 3x3 matrix derived from SMPTE EG 432-1 / Rec. 709 primaries.
     private const float P3ToSrgbR0 = 1.224940176f;
@@ -42,9 +51,20 @@ internal static class HeicFallbackDecoder
     private static readonly float[] SrgbToLinearLut = BuildSrgbToLinearLut();
     private static readonly byte[] LinearToSrgbLut = BuildLinearToSrgbLut();
 
-    internal readonly record struct HeicColorInfo(byte[]? IccProfile, ushort? NclxColourPrimaries)
+    internal readonly record struct HeicColorInfo(
+        byte[]? IccProfile,
+        ushort? NclxColourPrimaries,
+        ushort? NclxTransferCharacteristics = null,
+        ushort? NclxMatrixCoefficients = null,
+        bool? NclxFullRange = null)
     {
-        public bool IsDisplayP3 => IccProfile is null && NclxColourPrimaries == ColourPrimariesDisplayP3;
+        public bool IsSdrTransfer => NclxTransferCharacteristics is
+            TransferBt709 or TransferSmpte170M or TransferSrgb or TransferBt2020_10Bit or TransferBt2020_12Bit;
+
+        public bool IsDisplayP3 => IccProfile is null
+            && NclxColourPrimaries == ColourPrimariesDisplayP3
+            && IsSdrTransfer;
+
         public bool HasColorInfo => IccProfile is not null || NclxColourPrimaries is not null;
     }
 
@@ -59,6 +79,26 @@ internal static class HeicFallbackDecoder
         try
         {
             return DecodeCore(input, maxPixelSize, targetFormat, ct, allowEmbeddedThumbnail);
+        }
+        finally
+        {
+            FallbackDecodeSlots.Release();
+        }
+    }
+
+    public static async Task<(BitmapSource ThumbBitmap, BitmapSource? FullResBitmap, int OriginalWidth, int OriginalHeight, bool UsedEmbeddedThumbnail)> DecodeForThumbnailAsync(
+        Stream input,
+        int maxPixelSize,
+        System.Windows.Media.PixelFormat targetFormat,
+        Func<bool>? tryAcquireFullResSlot,
+        Action? releaseFullResSlot,
+        CancellationToken ct)
+    {
+        await FallbackDecodeSlots.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return DecodeForThumbnailCore(
+                input, maxPixelSize, targetFormat, tryAcquireFullResSlot, releaseFullResSlot, ct);
         }
         finally
         {
@@ -84,12 +124,9 @@ internal static class HeicFallbackDecoder
         }
     }
 
-    private static (BitmapSource Bitmap, int OriginalWidth, int OriginalHeight) DecodeCore(
+    private static (HeicImage Image, int Width, int Height, uint PrimaryItemId) LoadValidatedImage(
         Stream input,
-        int? maxPixelSize,
-        System.Windows.Media.PixelFormat targetFormat,
-        CancellationToken ct,
-        bool allowEmbeddedThumbnail)
+        CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         input.Position = 0;
@@ -126,54 +163,46 @@ internal static class HeicFallbackDecoder
         WicImageCodec.ValidateDimensions(rawWidth, rawHeight);
         ct.ThrowIfCancellationRequested();
 
-        int width = (int)rawWidth;
-        int height = (int)rawHeight;
+        return (image, (int)rawWidth, (int)rawHeight, image.Header?.DefaultFrameId ?? 0);
+    }
 
-        int decodedWidth = width;
-        int decodedHeight = height;
-        uint primaryItemId = image.Header?.DefaultFrameId ?? 0;
-        uint decodedItemId = primaryItemId;
-        byte[]? pixels = null;
-
-        if (allowEmbeddedThumbnail && maxPixelSize is int maxEdge &&
-            TryDecodeEmbeddedThumbnail(image, width, height, maxEdge, ct,
-                out byte[]? thumbPixels, out int thumbWidth, out int thumbHeight, out uint thumbItemId))
-        {
-            pixels = thumbPixels;
-            decodedWidth = thumbWidth;
-            decodedHeight = thumbHeight;
-            decodedItemId = thumbItemId;
-        }
-
-        if (pixels is null)
-        {
-            int expectedBytes = checked(width * height * 4);
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                pixels = image.GetByteArray(Openize.Heic.Decoder.PixelFormat.Bgra32);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                throw new InvalidDataException("Failed to decode HEIC/HEIF pixel data.", ex);
-            }
-
-            if (pixels is null || pixels.Length < expectedBytes)
-                throw new InvalidDataException("Decoded HEIC/HEIF pixel buffer is incomplete.");
-
-            decodedWidth = width;
-            decodedHeight = height;
-            decodedItemId = primaryItemId;
-        }
-
+    private static byte[] DecodePrimaryPixels(HeicImage image, int width, int height, CancellationToken ct)
+    {
+        int expectedBytes = checked(width * height * 4);
         ct.ThrowIfCancellationRequested();
+        byte[]? pixels;
+        try
+        {
+            pixels = image.GetByteArray(Openize.Heic.Decoder.PixelFormat.Bgra32);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new InvalidDataException("Failed to decode HEIC/HEIF pixel data.", ex);
+        }
 
+        if (pixels is null || pixels.Length < expectedBytes)
+            throw new InvalidDataException("Decoded HEIC/HEIF pixel buffer is incomplete.");
+
+        return pixels;
+    }
+
+    private static HeicColorInfo ResolveColorInfo(Stream input, uint decodedItemId, uint primaryItemId)
+    {
         HeicColorInfo colorInfo = TryExtractColorInfo(input, decodedItemId != 0 ? decodedItemId : null);
         if (!colorInfo.HasColorInfo && decodedItemId != 0 && primaryItemId != 0 && decodedItemId != primaryItemId)
             colorInfo = TryExtractColorInfo(input, primaryItemId);
+        return colorInfo;
+    }
 
-        ct.ThrowIfCancellationRequested();
-
+    private static BitmapSource BuildOutputBitmap(
+        byte[] pixels,
+        int decodedWidth,
+        int decodedHeight,
+        int? maxPixelSize,
+        HeicColorInfo colorInfo,
+        System.Windows.Media.PixelFormat targetFormat,
+        CancellationToken ct)
+    {
         BitmapSource bitmap;
         if (colorInfo.IsDisplayP3)
         {
@@ -202,6 +231,101 @@ internal static class HeicFallbackDecoder
         }
 
         ct.ThrowIfCancellationRequested();
+        return bitmap;
+    }
+
+    private static (BitmapSource ThumbBitmap, BitmapSource? FullResBitmap, int OriginalWidth, int OriginalHeight, bool UsedEmbeddedThumbnail) DecodeForThumbnailCore(
+        Stream input,
+        int maxPixelSize,
+        System.Windows.Media.PixelFormat targetFormat,
+        Func<bool>? tryAcquireFullResSlot,
+        Action? releaseFullResSlot,
+        CancellationToken ct)
+    {
+        var (image, width, height, primaryItemId) = LoadValidatedImage(input, ct);
+
+        // Always prefer the embedded HEIC 'thmb' thumbnail first so grid thumbnails render
+        // in milliseconds without blocking behind full-resolution software H.265 decoding.
+        if (TryDecodeEmbeddedThumbnail(image, width, height, maxPixelSize, ct,
+                out byte[]? thumbPixels, out int thumbWidth, out int thumbHeight, out uint thumbItemId))
+        {
+            ct.ThrowIfCancellationRequested();
+            HeicColorInfo thumbColor = ResolveColorInfo(input, thumbItemId, primaryItemId);
+            ct.ThrowIfCancellationRequested();
+            BitmapSource fastThumb = BuildOutputBitmap(
+                thumbPixels!, thumbWidth, thumbHeight, maxPixelSize, thumbColor, targetFormat, ct);
+            return (fastThumb, null, width, height, true);
+        }
+
+        // No usable embedded thumbnail: fall back to full-resolution software decode of the primary frame.
+        byte[] pixels = DecodePrimaryPixels(image, width, height, ct);
+        ct.ThrowIfCancellationRequested();
+        HeicColorInfo colorInfo = ResolveColorInfo(input, primaryItemId, primaryItemId);
+        ct.ThrowIfCancellationRequested();
+
+        // Only retain the full-resolution bitmap for compatible JPEG warmup if a bounded slot is available,
+        // preventing multiple ~195MB (48MP) bitmaps from accumulating in memory simultaneously.
+        bool keepFullRes = tryAcquireFullResSlot is not null && tryAcquireFullResSlot();
+        if (keepFullRes)
+        {
+            try
+            {
+                BitmapSource fullResBitmap = BuildOutputBitmap(
+                    pixels, width, height, maxPixelSize: null, colorInfo, targetFormat, ct);
+                BitmapSource thumbBitmap = WicImageCodec.ScaleToFit(fullResBitmap, maxPixelSize);
+                ct.ThrowIfCancellationRequested();
+                return (thumbBitmap, fullResBitmap, width, height, false);
+            }
+            catch
+            {
+                releaseFullResSlot?.Invoke();
+                throw;
+            }
+        }
+
+        BitmapSource scaledThumb = BuildOutputBitmap(
+            pixels, width, height, maxPixelSize, colorInfo, targetFormat, ct);
+        return (scaledThumb, null, width, height, false);
+    }
+
+    private static (BitmapSource Bitmap, int OriginalWidth, int OriginalHeight) DecodeCore(
+        Stream input,
+        int? maxPixelSize,
+        System.Windows.Media.PixelFormat targetFormat,
+        CancellationToken ct,
+        bool allowEmbeddedThumbnail)
+    {
+        var (image, width, height, primaryItemId) = LoadValidatedImage(input, ct);
+
+        int decodedWidth = width;
+        int decodedHeight = height;
+        uint decodedItemId = primaryItemId;
+        byte[]? pixels = null;
+
+        if (allowEmbeddedThumbnail && maxPixelSize is int maxEdge &&
+            TryDecodeEmbeddedThumbnail(image, width, height, maxEdge, ct,
+                out byte[]? thumbPixels, out int thumbWidth, out int thumbHeight, out uint thumbItemId))
+        {
+            pixels = thumbPixels;
+            decodedWidth = thumbWidth;
+            decodedHeight = thumbHeight;
+            decodedItemId = thumbItemId;
+        }
+
+        if (pixels is null)
+        {
+            pixels = DecodePrimaryPixels(image, width, height, ct);
+            decodedWidth = width;
+            decodedHeight = height;
+            decodedItemId = primaryItemId;
+        }
+
+        ct.ThrowIfCancellationRequested();
+        HeicColorInfo colorInfo = ResolveColorInfo(input, decodedItemId, primaryItemId);
+        ct.ThrowIfCancellationRequested();
+
+        BitmapSource bitmap = BuildOutputBitmap(
+            pixels, decodedWidth, decodedHeight, maxPixelSize, colorInfo, targetFormat, ct);
         return (bitmap, width, height);
     }
 
@@ -413,8 +537,10 @@ internal static class HeicFallbackDecoder
         => TryExtractColorInfo(stream).IccProfile;
 
     /// <summary>
-    /// Extract color metadata (ICC profile bytes or nclx colour_primaries) associated with the target item
+    /// Extract color metadata (ICC profile bytes or 7-byte nclx CICP fields) associated with the target item
     /// (defaults to the primary item declared in pitm) under meta -> iprp -> (ipco + ipma).
+    /// When the target item has no direct colr property, follows meta -> iref 'dimg' references (e.g. Apple HEIC
+    /// image grids) to inherit the first referenced tile's colr property.
     /// Falls back to scanning all colr boxes in ipco only when pitm or ipma are absent.
     /// </summary>
     internal static HeicColorInfo TryExtractColorInfo(Stream stream, uint? targetItemId = null)
@@ -447,69 +573,271 @@ internal static class HeicFallbackDecoder
                 resolvedItemId = pitmId;
             }
 
-            HashSet<int>? associatedIndices = null;
-            bool filterByAssociation = false;
             if (resolvedItemId is uint itemId)
             {
-                if (TryReadAssociatedPropertyIndices(stream, iprpStart, iprpEnd, itemId, out var indices))
+                if (TryReadAssociatedPropertyIndices(stream, iprpStart, iprpEnd, itemId, out var primaryIndices))
                 {
-                    associatedIndices = indices;
-                    filterByAssociation = true;
-                }
-            }
+                    HeicColorInfo directColor = ReadColorInfoFromIpco(stream, ipcoStart, ipcoEnd, primaryIndices);
+                    if (directColor.HasColorInfo)
+                        return directColor;
 
-            byte[]? iccProfile = null;
-            ushort? nclxPrimaries = null;
-
-            long cursor = ipcoStart;
-            int propertyIndex = 1; // ISO/IEC 23008-12: ipco property indices are 1-based.
-            Span<byte> colourTypeBuf = stackalloc byte[4];
-            Span<byte> primariesBuf = stackalloc byte[2];
-
-            while (cursor + 8 <= ipcoEnd)
-            {
-                if (!TryReadBoxHeader(stream, cursor, ipcoEnd, out uint boxType, out long payloadStart, out long boxEnd))
-                    break;
-
-                bool isMatch = !filterByAssociation || associatedIndices!.Contains(propertyIndex);
-                if (isMatch && boxType == BoxColr && boxEnd - payloadStart > 4)
-                {
-                    stream.Position = payloadStart;
-                    if (TryReadExact(stream, colourTypeBuf))
+                    // Derived grid items (such as Apple iPhone HEIC grids) often attach colr only to
+                    // their underlying 'dimg' tile items rather than directly to the grid item itself.
+                    List<uint>? dimgTargets = TryReadDimgTargets(stream, metaChildrenStart, metaEnd, itemId);
+                    if (dimgTargets is { Count: > 0 })
                     {
-                        uint colourType = BinaryPrimitives.ReadUInt32BigEndian(colourTypeBuf);
-                        if (colourType is ColourTypeRicc or ColourTypeProf && iccProfile is null)
+                        var colrBoxes = IndexColrProperties(stream, ipcoStart, ipcoEnd);
+                        if (colrBoxes.Count > 0)
                         {
-                            long iccLen = boxEnd - (payloadStart + 4);
-                            if (iccLen is >= 128 and <= MaxIccProfileBytes)
+                            var tileSet = new HashSet<uint>(dimgTargets);
+                            var tileAssociations = ReadAssociatedPropertyIndicesForItems(
+                                stream, iprpStart, iprpEnd, tileSet);
+
+                            foreach (uint tileId in dimgTargets)
                             {
-                                byte[] icc = new byte[iccLen];
-                                if (TryReadExact(stream, icc))
-                                    iccProfile = icc;
+                                if (!tileAssociations.TryGetValue(tileId, out var tileIndices) || tileIndices.Count == 0)
+                                    continue;
+
+                                HeicColorInfo tileColor = ReadColorInfoFromIndexedColr(stream, colrBoxes, tileIndices);
+                                if (tileColor.HasColorInfo)
+                                    return tileColor;
                             }
-                        }
-                        else if (colourType == ColourTypeNclx && nclxPrimaries is null && boxEnd - (payloadStart + 4) >= 2)
-                        {
-                            if (TryReadExact(stream, primariesBuf))
-                                nclxPrimaries = BinaryPrimitives.ReadUInt16BigEndian(primariesBuf);
                         }
                     }
 
-                    if (iccProfile is not null)
-                        break;
+                    return default;
                 }
-
-                cursor = boxEnd;
-                propertyIndex++;
             }
 
-            return new HeicColorInfo(iccProfile, nclxPrimaries);
+            return ReadColorInfoFromIpco(stream, ipcoStart, ipcoEnd, associatedIndices: null);
         }
-        catch (Exception ex) when (ex is IOException or ArgumentOutOfRangeException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or ArgumentOutOfRangeException or InvalidOperationException
+            or OverflowException)
         {
             // Ignore malformed optional color metadata.
             return default;
         }
+    }
+
+    private readonly record struct BoxRange(long PayloadStart, long BoxEnd);
+
+    private static Dictionary<int, BoxRange> IndexColrProperties(Stream stream, long ipcoStart, long ipcoEnd)
+    {
+        var result = new Dictionary<int, BoxRange>();
+        long cursor = ipcoStart;
+        int propertyIndex = 1; // ISO/IEC 23008-12: ipco property indices are 1-based.
+
+        while (cursor + 8 <= ipcoEnd)
+        {
+            if (!TryReadBoxHeader(stream, cursor, ipcoEnd, out uint boxType, out long payloadStart, out long boxEnd))
+                break;
+
+            if (boxType == BoxColr && boxEnd - payloadStart > 4)
+                result[propertyIndex] = new BoxRange(payloadStart, boxEnd);
+
+            cursor = boxEnd;
+            propertyIndex++;
+        }
+
+        return result;
+    }
+
+    private static HeicColorInfo ReadColorInfoFromIpco(
+        Stream stream,
+        long ipcoStart,
+        long ipcoEnd,
+        HashSet<int>? associatedIndices)
+    {
+        if (associatedIndices is not null && associatedIndices.Count == 0)
+            return default;
+
+        byte[]? iccProfile = null;
+        HeicColorInfo nclxInfo = default;
+
+        long cursor = ipcoStart;
+        int propertyIndex = 1; // ISO/IEC 23008-12: ipco property indices are 1-based.
+
+        while (cursor + 8 <= ipcoEnd)
+        {
+            if (!TryReadBoxHeader(stream, cursor, ipcoEnd, out uint boxType, out long payloadStart, out long boxEnd))
+                break;
+
+            bool isMatch = associatedIndices is null || associatedIndices.Contains(propertyIndex);
+            if (isMatch && boxType == BoxColr && boxEnd - payloadStart > 4)
+            {
+                ReadColrPayload(stream, payloadStart, boxEnd, ref iccProfile, ref nclxInfo);
+                if (iccProfile is not null)
+                    break;
+            }
+
+            cursor = boxEnd;
+            propertyIndex++;
+        }
+
+        return CombineColorInfo(iccProfile, nclxInfo);
+    }
+
+    private static HeicColorInfo ReadColorInfoFromIndexedColr(
+        Stream stream,
+        Dictionary<int, BoxRange> colrBoxes,
+        HashSet<int> associatedIndices)
+    {
+        byte[]? iccProfile = null;
+        HeicColorInfo nclxInfo = default;
+
+        foreach (int propertyIndex in associatedIndices.OrderBy(i => i))
+        {
+            if (!colrBoxes.TryGetValue(propertyIndex, out var range))
+                continue;
+
+            ReadColrPayload(stream, range.PayloadStart, range.BoxEnd, ref iccProfile, ref nclxInfo);
+            if (iccProfile is not null)
+                break;
+        }
+
+        return CombineColorInfo(iccProfile, nclxInfo);
+    }
+
+    private static void ReadColrPayload(
+        Stream stream,
+        long payloadStart,
+        long boxEnd,
+        ref byte[]? iccProfile,
+        ref HeicColorInfo nclxInfo)
+    {
+        long dataLength = boxEnd - (payloadStart + 4);
+        if (dataLength <= 0)
+            return;
+
+        stream.Position = payloadStart;
+        Span<byte> colourTypeBuf = stackalloc byte[4];
+        if (!TryReadExact(stream, colourTypeBuf))
+            return;
+
+        uint colourType = BinaryPrimitives.ReadUInt32BigEndian(colourTypeBuf);
+        if (colourType is ColourTypeRicc or ColourTypeProf && iccProfile is null)
+        {
+            if (dataLength is >= 128 and <= MaxIccProfileBytes)
+            {
+                byte[] icc = new byte[dataLength];
+                if (TryReadExact(stream, icc))
+                    iccProfile = icc;
+            }
+        }
+        else if (colourType == ColourTypeNclx && !nclxInfo.HasColorInfo && dataLength >= 7)
+        {
+            // ISO/IEC 14496-12 §12.1.5: nclx payload is 7 bytes:
+            // uint16 colour_primaries, uint16 transfer_characteristics, uint16 matrix_coefficients, uint8 full_range_flag.
+            Span<byte> nclxBuf = stackalloc byte[7];
+            if (TryReadExact(stream, nclxBuf))
+            {
+                ushort primaries = BinaryPrimitives.ReadUInt16BigEndian(nclxBuf[0..2]);
+                ushort transfer = BinaryPrimitives.ReadUInt16BigEndian(nclxBuf[2..4]);
+                ushort matrix = BinaryPrimitives.ReadUInt16BigEndian(nclxBuf[4..6]);
+                bool fullRange = (nclxBuf[6] & 0x80) != 0;
+                nclxInfo = new HeicColorInfo(null, primaries, transfer, matrix, fullRange);
+            }
+        }
+    }
+
+    private static HeicColorInfo CombineColorInfo(byte[]? iccProfile, HeicColorInfo nclxInfo)
+        => iccProfile is not null
+            ? new HeicColorInfo(
+                iccProfile,
+                nclxInfo.NclxColourPrimaries,
+                nclxInfo.NclxTransferCharacteristics,
+                nclxInfo.NclxMatrixCoefficients,
+                nclxInfo.NclxFullRange)
+            : nclxInfo;
+
+    /// <summary>
+    /// Parse meta -> iref FullBox (version 0: 16-bit item IDs; version 1: 32-bit item IDs) and return
+    /// ordered target item IDs referenced via 'dimg' from <paramref name="fromItemId"/>.
+    /// </summary>
+    private static List<uint>? TryReadDimgTargets(
+        Stream stream,
+        long metaChildrenStart,
+        long metaEnd,
+        uint fromItemId)
+    {
+        List<uint>? targets = null;
+        HashSet<uint>? seen = null;
+
+        long cursor = metaChildrenStart;
+        Span<byte> fullBoxHeader = stackalloc byte[4];
+        Span<byte> idBuf = stackalloc byte[4];
+        Span<byte> countBuf = stackalloc byte[2];
+
+        while (cursor + 8 <= metaEnd)
+        {
+            if (!TryReadBoxHeader(stream, cursor, metaEnd, out uint boxType, out long payloadStart, out long boxEnd))
+                break;
+
+            if (boxType == BoxIref && boxEnd - payloadStart >= 4)
+            {
+                stream.Position = payloadStart;
+                if (TryReadExact(stream, fullBoxHeader))
+                {
+                    byte version = fullBoxHeader[0];
+                    if (version <= 1)
+                    {
+                        int idBytes = version == 0 ? 2 : 4;
+                        long refCursor = payloadStart + 4;
+
+                        while (refCursor + 8 <= boxEnd)
+                        {
+                            if (!TryReadBoxHeader(stream, refCursor, boxEnd, out uint refType, out long refPayloadStart, out long refEnd))
+                                break;
+
+                            if (refType == BoxDimg && refEnd - refPayloadStart >= idBytes + 2)
+                            {
+                                stream.Position = refPayloadStart;
+                                if (TryReadExact(stream, idBuf[..idBytes]) && TryReadExact(stream, countBuf))
+                                {
+                                    uint entryFromId = version == 0
+                                        ? BinaryPrimitives.ReadUInt16BigEndian(idBuf[..2])
+                                        : BinaryPrimitives.ReadUInt32BigEndian(idBuf);
+                                    ushort referenceCount = BinaryPrimitives.ReadUInt16BigEndian(countBuf);
+
+                                    if (entryFromId == fromItemId && referenceCount > 0)
+                                    {
+                                        long remainingBytes = refEnd - stream.Position;
+                                        long maxPossible = remainingBytes / idBytes;
+                                        int safeCount = (int)Math.Min(referenceCount, maxPossible);
+
+                                        for (int i = 0; i < safeCount; i++)
+                                        {
+                                            if (!TryReadExact(stream, idBuf[..idBytes]))
+                                                break;
+
+                                            uint toItemId = version == 0
+                                                ? BinaryPrimitives.ReadUInt16BigEndian(idBuf[..2])
+                                                : BinaryPrimitives.ReadUInt32BigEndian(idBuf);
+
+                                            if (toItemId == fromItemId)
+                                                continue;
+
+                                            seen ??= [];
+                                            if (seen.Add(toItemId))
+                                            {
+                                                targets ??= [];
+                                                targets.Add(toItemId);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            refCursor = refEnd;
+                        }
+                    }
+                }
+            }
+
+            cursor = boxEnd;
+        }
+
+        return targets;
     }
 
     private static bool TryReadPrimaryItemId(Stream stream, long payloadStart, long boxEnd, out uint itemId)
@@ -550,7 +878,31 @@ internal static class HeicFallbackDecoder
         uint targetItemId,
         out HashSet<int> indices)
     {
-        indices = [];
+        var singleTarget = new HashSet<uint> { targetItemId };
+        bool foundAnyIpma = TryReadAssociatedPropertyIndicesCore(
+            stream, iprpStart, iprpEnd, singleTarget, out var map);
+        indices = map.TryGetValue(targetItemId, out var found) ? found : [];
+        return foundAnyIpma;
+    }
+
+    private static Dictionary<uint, HashSet<int>> ReadAssociatedPropertyIndicesForItems(
+        Stream stream,
+        long iprpStart,
+        long iprpEnd,
+        HashSet<uint> targetItemIds)
+    {
+        TryReadAssociatedPropertyIndicesCore(stream, iprpStart, iprpEnd, targetItemIds, out var map);
+        return map;
+    }
+
+    private static bool TryReadAssociatedPropertyIndicesCore(
+        Stream stream,
+        long iprpStart,
+        long iprpEnd,
+        HashSet<uint> targetItemIds,
+        out Dictionary<uint, HashSet<int>> associations)
+    {
+        associations = [];
         bool foundAnyIpma = false;
 
         long cursor = iprpStart;
@@ -596,8 +948,14 @@ internal static class HeicFallbackDecoder
                         if (stream.Position + bytesNeeded > boxEnd)
                             break;
 
-                        if (entryItemId == targetItemId)
+                        if (targetItemIds.Contains(entryItemId))
                         {
+                            if (!associations.TryGetValue(entryItemId, out var set))
+                            {
+                                set = [];
+                                associations[entryItemId] = set;
+                            }
+
                             for (int a = 0; a < associationCount; a++)
                             {
                                 if (!TryReadExact(stream, assocBuf[..assocBytes]))
@@ -608,7 +966,7 @@ internal static class HeicFallbackDecoder
                                     : assocBuf[0] & 0x7F;
 
                                 if (propIndex > 0)
-                                    indices.Add(propIndex);
+                                    set.Add(propIndex);
                             }
                         }
                         else

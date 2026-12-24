@@ -4,7 +4,20 @@ namespace LocalSendShelf.Image;
 
 internal static class CacheFiles
 {
+    private readonly record struct CacheDirectoryPolicy(
+        string Name,
+        bool Recursive,
+        bool PruneEmptySubdirectories,
+        string[] AllowedExtensions);
+
     private static readonly string[] Directories = ["thumbs", "converted"];
+
+    private static readonly CacheDirectoryPolicy[] PurgePolicies =
+    [
+        new("thumbs", Recursive: false, PruneEmptySubdirectories: false, [".jpg", ".tmp"]),
+        new("converted", Recursive: true, PruneEmptySubdirectories: true, [".jpg", ".tmp"]),
+        new("shell-icons", Recursive: true, PruneEmptySubdirectories: true, [".png", ".tmp"]),
+    ];
 
     // Writers run in parallel. A sweep must never see a live temporary file as an orphan.
     private static readonly ReaderWriterLockSlim SweepLock = new();
@@ -51,11 +64,18 @@ internal static class CacheFiles
 
     public static void WriteBytes(byte[] data, string path, CancellationToken ct)
     {
-        string temp = Path.Combine(Path.GetDirectoryName(path)!, $"{Guid.NewGuid():N}.tmp");
+        string parentDir = Path.GetDirectoryName(path)
+            ?? throw new IOException($"Cache file path has no parent directory: {path}");
+        string temp = Path.Combine(parentDir, $"{Guid.NewGuid():N}.tmp");
         SweepLock.EnterReadLock();
         try
         {
             ct.ThrowIfCancellationRequested();
+            EnsureParentDirectorySafe(parentDir);
+
+            if (File.Exists(path) && File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException($"Cache target cannot be a link: {path}");
+
             using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 output.Write(data, 0, data.Length);
 
@@ -73,6 +93,21 @@ internal static class CacheFiles
         }
     }
 
+    private static void EnsureParentDirectorySafe(string directoryPath)
+    {
+        var dir = new DirectoryInfo(directoryPath);
+        for (var current = dir; current != null; current = current.Parent)
+        {
+            if (current.Exists && current.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException($"Cache directory cannot be a link: {current.FullName}");
+        }
+
+        var created = Directory.CreateDirectory(directoryPath);
+        created.Refresh();
+        if (created.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException($"Cache directory cannot be a link: {created.FullName}");
+    }
+
     public static void Purge(string root, long maxBytes, TimeSpan ttl, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
@@ -85,37 +120,19 @@ internal static class CacheFiles
 
             var now = DateTime.UtcNow;
             var retained = new List<FileInfo>();
+            var subdirectoriesToPrune = new List<DirectoryInfo>();
             long total = 0;
-            foreach (string name in Directories)
+
+            foreach (var policy in PurgePolicies)
             {
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    var directory = new DirectoryInfo(Path.Combine(root, name));
+                    var directory = new DirectoryInfo(Path.Combine(root, policy.Name));
                     if (!IsSafeLocalDirectory(directory))
                         continue;
 
-                    foreach (var file in directory.EnumerateFiles())
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        if (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                            continue;
-                        // Only ever touch Shelf's own generated artifacts (.jpg / .tmp).
-                        if (!file.Extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase) &&
-                            !file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        if (file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase) ||
-                            now - file.LastWriteTimeUtc >= ttl)
-                        {
-                            if (TryDelete(file.FullName))
-                                continue;
-                        }
-                        else
-                        {
-                            retained.Add(file);
-                        }
-                        total += file.Length;
-                    }
+                    ScanDirectory(directory, policy, now, ttl, retained, subdirectoriesToPrune, ref total, ct);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -123,21 +140,128 @@ internal static class CacheFiles
                 }
             }
 
-            if (total <= maxBytes)
-                return;
+            if (total > maxBytes)
+            {
+                foreach (var file in retained.OrderBy(file => file.LastAccessTimeUtc))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (total <= maxBytes)
+                        break;
+                    if (TryDelete(file.FullName))
+                        total -= file.Length;
+                }
+            }
 
-            foreach (var file in retained.OrderBy(file => file.LastAccessTimeUtc))
+            // Prune emptied subdirectories (e.g. converted\{hash}) bottom-up after TTL and LRU eviction.
+            foreach (var subDir in subdirectoriesToPrune.OrderByDescending(d => d.FullName.Length))
             {
                 ct.ThrowIfCancellationRequested();
-                if (total <= maxBytes)
-                    break;
-                if (TryDelete(file.FullName))
-                    total -= file.Length;
+                TryDeleteEmptyDirectory(subDir);
             }
         }
         finally
         {
             SweepLock.ExitWriteLock();
+        }
+    }
+
+    private static void ScanDirectory(
+        DirectoryInfo rootDir,
+        CacheDirectoryPolicy policy,
+        DateTime now,
+        TimeSpan ttl,
+        List<FileInfo> retained,
+        List<DirectoryInfo> subdirectoriesToPrune,
+        ref long total,
+        CancellationToken ct)
+    {
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(rootDir);
+
+        while (pending.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var current = pending.Pop();
+
+            try
+            {
+                foreach (var file in current.EnumerateFiles())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        continue;
+
+                    // Only ever touch Shelf's own generated artifacts.
+                    if (!HasAllowedExtension(file.Extension, policy.AllowedExtensions))
+                        continue;
+
+                    if (file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                        now - file.LastWriteTimeUtc >= ttl)
+                    {
+                        if (TryDelete(file.FullName))
+                            continue;
+                    }
+                    else
+                    {
+                        retained.Add(file);
+                    }
+
+                    total += file.Length;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Continue scanning remaining directories even if one folder is locked/inaccessible.
+            }
+
+            if (!policy.Recursive)
+                continue;
+
+            try
+            {
+                foreach (var subDir in current.EnumerateDirectories())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    // Never traverse into symlinks, junctions, or mount points.
+                    if (subDir.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        continue;
+
+                    pending.Push(subDir);
+                    if (policy.PruneEmptySubdirectories)
+                        subdirectoriesToPrune.Add(subDir);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Ignore inaccessible subdirectories.
+            }
+        }
+    }
+
+    private static bool HasAllowedExtension(string extension, string[] allowedExtensions)
+    {
+        foreach (string allowed in allowedExtensions)
+        {
+            if (extension.Equals(allowed, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static void TryDeleteEmptyDirectory(DirectoryInfo directory)
+    {
+        try
+        {
+            directory.Refresh();
+            if (!directory.Exists || directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                return;
+
+            // recursive: false atomically succeeds only when strictly empty; never deletes non-empty directories.
+            Directory.Delete(directory.FullName, recursive: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Directory still contains files/subdirectories or is in use.
         }
     }
 

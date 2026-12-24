@@ -14,7 +14,15 @@ public sealed class ImagePipelineService : IImagePipelineService
 {
     private const int ThumbnailQuality = 82;
     internal const int MaxCompatibleFileNameStemLength = 80;
+    internal const int MaxConcurrentFullResWarmups = 1;
     private static readonly SemaphoreSlim DecodeSlots = new(Math.Min(4, Math.Max(2, Environment.ProcessorCount / 2)));
+    internal static readonly SemaphoreSlim FullResWarmupSlots = new(MaxConcurrentFullResWarmups, MaxConcurrentFullResWarmups);
+    private static readonly HashSet<string> ReservedWindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
     private readonly string _cacheRootDirectory;
     private readonly bool _forceHeicFallbackDecoder;
 
@@ -86,29 +94,40 @@ public sealed class ImagePipelineService : IImagePipelineService
                     return hit;
 
                 bool needsWarmup = !CacheFiles.TryTouch(compatiblePath);
-                var (thumbResult, fullResFallbackBitmap) = await DecodeForThumbnailAsync(
-                    source,
-                    maxPixelSize,
-                    keepFullResForFallbackWarmup: needsWarmup,
-                    (thumbBitmap, width, height, usedFallback, fullResBitmap) =>
-                    {
-                        string comment = FormattableString.Invariant($"{width}x{height}");
-                        byte[] jpegBytes = WicImageCodec.EncodeJpeg(thumbBitmap, ThumbnailQuality, comment);
-                        CacheFiles.WriteBytes(jpegBytes, thumbPath, token);
-                        return (new ThumbnailResult(thumbPath, width, height, usedFallback), fullResBitmap);
-                    },
-                    token).ConfigureAwait(false);
-
-                // Warm up the compatible JPEG cache AFTER DecodeSlots has been released so we can
-                // safely share SharedRequest<string> with concurrent EnsureCompatibleFileAsync calls
-                // without any lock-ordering deadlock, and without failing thumbnail return on warmup errors.
-                if (fullResFallbackBitmap is not null && !CacheFiles.TryTouch(compatiblePath))
+                bool holdsWarmupSlot = false;
+                try
                 {
-                    await TryWarmupCompatibleFileAsync(compatiblePath, fullResFallbackBitmap, quality, token)
-                        .ConfigureAwait(false);
-                }
+                    var ((thumbResult, fullResFallbackBitmap), acquiredWarmupSlot) = await DecodeForThumbnailAsync(
+                        source,
+                        maxPixelSize,
+                        keepFullResForFallbackWarmup: needsWarmup,
+                        (thumbBitmap, width, height, usedFallback, fullResBitmap) =>
+                        {
+                            string comment = FormattableString.Invariant($"{width}x{height}");
+                            byte[] jpegBytes = WicImageCodec.EncodeJpeg(thumbBitmap, ThumbnailQuality, comment);
+                            CacheFiles.WriteBytes(jpegBytes, thumbPath, token);
+                            return (new ThumbnailResult(thumbPath, width, height, usedFallback), fullResBitmap);
+                        },
+                        token).ConfigureAwait(false);
+                    holdsWarmupSlot = acquiredWarmupSlot;
 
-                return thumbResult;
+                    // Only when no embedded 'thmb' was available and a full-resolution fallback decode was
+                    // forced do we reuse that bitmap to warm up the compatible JPEG cache. Holding
+                    // FullResWarmupSlots caps concurrent full-res bitmaps in memory after DecodeSlots exits,
+                    // while avoiding any lock-ordering deadlock with concurrent EnsureCompatibleFileAsync calls.
+                    if (fullResFallbackBitmap is not null && !CacheFiles.TryTouch(compatiblePath))
+                    {
+                        await TryWarmupCompatibleFileAsync(compatiblePath, fullResFallbackBitmap, quality, token)
+                            .ConfigureAwait(false);
+                    }
+
+                    return thumbResult;
+                }
+                finally
+                {
+                    if (holdsWarmupSlot)
+                        FullResWarmupSlots.Release();
+                }
             }, ct);
         }, ct);
     }
@@ -152,11 +171,47 @@ public sealed class ImagePipelineService : IImagePipelineService
         CancellationToken ct = default)
         => Task.Run(() => CacheFiles.Purge(_cacheRootDirectory, maxBytes, ttl, ct), ct);
 
-    private string GetCompatibleFilePath(FileInfo source, int quality)
+    internal string GetCompatibleFilePath(FileInfo source, int quality)
     {
         string hash = CacheKey(source, 0, quality);
-        string name = TruncateStem(Path.GetFileNameWithoutExtension(source.Name), MaxCompatibleFileNameStemLength);
-        return Path.Combine(_cacheRootDirectory, "converted", $"{name}_{hash}.jpg");
+        string name = SanitizeCompatibleStem(Path.GetFileNameWithoutExtension(source.Name), MaxCompatibleFileNameStemLength);
+        return Path.Combine(_cacheRootDirectory, "converted", hash, $"{name}.jpg");
+    }
+
+    internal static string SanitizeCompatibleStem(string rawStem, int maxLength = MaxCompatibleFileNameStemLength)
+    {
+        if (string.IsNullOrEmpty(rawStem))
+            return "image";
+
+        char[] invalid = Path.GetInvalidFileNameChars();
+        StringBuilder? sb = null;
+        for (int i = 0; i < rawStem.Length; i++)
+        {
+            char c = rawStem[i];
+            bool isInvalid = c < 0x20 || Array.IndexOf(invalid, c) >= 0;
+            if (isInvalid)
+            {
+                sb ??= new StringBuilder(rawStem, 0, i, rawStem.Length);
+                sb.Append('_');
+            }
+            else if (sb is not null)
+            {
+                sb.Append(c);
+            }
+        }
+
+        string cleaned = (sb is null ? rawStem : sb.ToString()).Trim();
+        if (cleaned.Length == 0 || cleaned.All(c => c == '.'))
+            return "image";
+
+        cleaned = TruncateStem(cleaned, maxLength).TrimEnd();
+        if (cleaned.Length == 0 || cleaned.All(c => c == '.'))
+            return "image";
+
+        if (ReservedWindowsDeviceNames.Contains(cleaned))
+            cleaned = "_" + cleaned;
+
+        return cleaned;
     }
 
     internal static string TruncateStem(string name, int maxLength)
@@ -283,7 +338,7 @@ public sealed class ImagePipelineService : IImagePipelineService
         }
     }
 
-    private async Task<T> DecodeForThumbnailAsync<T>(
+    private async Task<(T Result, bool AcquiredWarmupSlot)> DecodeForThumbnailAsync<T>(
         FileInfo source,
         int maxPixelSize,
         bool keepFullResForFallbackWarmup,
@@ -301,14 +356,16 @@ public sealed class ImagePipelineService : IImagePipelineService
 
             BitmapSource thumbBitmap;
             BitmapSource? fullResFallbackBitmap = null;
+            bool acquiredWarmupSlot = false;
             int width;
             int height;
             bool usedFallback;
 
             if (isHeic && _forceHeicFallbackDecoder)
             {
-                (thumbBitmap, fullResFallbackBitmap, width, height) = await DecodeHeicFallbackForThumbnailAsync(
-                    input, maxPixelSize, keepFullResForFallbackWarmup, ct).ConfigureAwait(false);
+                (thumbBitmap, fullResFallbackBitmap, width, height, acquiredWarmupSlot) =
+                    await DecodeHeicFallbackForThumbnailAsync(
+                        input, maxPixelSize, keepFullResForFallbackWarmup, ct).ConfigureAwait(false);
                 usedFallback = true;
             }
             else
@@ -323,8 +380,9 @@ public sealed class ImagePipelineService : IImagePipelineService
                 {
                     if (isHeic)
                     {
-                        (thumbBitmap, fullResFallbackBitmap, width, height) = await DecodeHeicFallbackForThumbnailAsync(
-                            input, maxPixelSize, keepFullResForFallbackWarmup, ct).ConfigureAwait(false);
+                        (thumbBitmap, fullResFallbackBitmap, width, height, acquiredWarmupSlot) =
+                            await DecodeHeicFallbackForThumbnailAsync(
+                                input, maxPixelSize, keepFullResForFallbackWarmup, ct).ConfigureAwait(false);
                         usedFallback = true;
                     }
                     else
@@ -334,8 +392,18 @@ public sealed class ImagePipelineService : IImagePipelineService
                 }
             }
 
-            ct.ThrowIfCancellationRequested();
-            return render(thumbBitmap, width, height, usedFallback, fullResFallbackBitmap);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                T rendered = render(thumbBitmap, width, height, usedFallback, fullResFallbackBitmap);
+                return (rendered, acquiredWarmupSlot);
+            }
+            catch
+            {
+                if (acquiredWarmupSlot)
+                    FullResWarmupSlots.Release();
+                throw;
+            }
         }
         finally
         {
@@ -343,25 +411,44 @@ public sealed class ImagePipelineService : IImagePipelineService
         }
     }
 
-    private static async Task<(BitmapSource ThumbBitmap, BitmapSource? FullResBitmap, int Width, int Height)> DecodeHeicFallbackForThumbnailAsync(
+    private static async Task<(BitmapSource ThumbBitmap, BitmapSource? FullResBitmap, int Width, int Height, bool AcquiredWarmupSlot)> DecodeHeicFallbackForThumbnailAsync(
         Stream input,
         int maxPixelSize,
         bool keepFullResForFallbackWarmup,
         CancellationToken ct)
     {
-        if (keepFullResForFallbackWarmup)
-        {
-            var (fullResBitmap, width, height) = await HeicFallbackDecoder.DecodeAsync(
-                input, maxPixelSize: null, PixelFormats.Bgr24, ct, allowEmbeddedThumbnail: false).ConfigureAwait(false);
-            BitmapSource thumbBitmap = WicImageCodec.ScaleToFit(fullResBitmap, maxPixelSize);
-            return (thumbBitmap, fullResBitmap, width, height);
-        }
-        else
-        {
-            var (thumbBitmap, width, height) = await HeicFallbackDecoder.DecodeAsync(
-                input, maxPixelSize, PixelFormats.Bgr24, ct, allowEmbeddedThumbnail: true).ConfigureAwait(false);
-            return (thumbBitmap, null, width, height);
-        }
+        bool acquiredWarmupSlot = false;
+        Func<bool>? tryAcquire = keepFullResForFallbackWarmup
+            ? () =>
+            {
+                if (FullResWarmupSlots.Wait(0))
+                {
+                    acquiredWarmupSlot = true;
+                    return true;
+                }
+                return false;
+            }
+            : null;
+        Action? release = keepFullResForFallbackWarmup
+            ? () =>
+            {
+                if (acquiredWarmupSlot)
+                {
+                    acquiredWarmupSlot = false;
+                    FullResWarmupSlots.Release();
+                }
+            }
+            : null;
+
+        var (thumbBitmap, fullResBitmap, width, height, _) = await HeicFallbackDecoder.DecodeForThumbnailAsync(
+            input,
+            maxPixelSize,
+            PixelFormats.Bgr24,
+            tryAcquire,
+            release,
+            ct).ConfigureAwait(false);
+
+        return (thumbBitmap, fullResBitmap, width, height, acquiredWarmupSlot);
     }
 
     private static bool IsWicDecodeFailure(Exception ex)
