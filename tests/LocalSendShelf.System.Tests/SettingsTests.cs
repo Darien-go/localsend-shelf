@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using LocalSendShelf.Core.Models;
 using Xunit;
 
@@ -93,5 +94,50 @@ public sealed class SettingsTests
         Assert.False(string.IsNullOrWhiteSpace(result.SourceDescription));
         Assert.True(Path.IsPathFullyQualified(result.DetectedPath!));
         Assert.Equal(Directory.Exists(result.DetectedPath), result.DirectoryExists);
+    }
+
+    [Fact]
+    public void Discovery_GetSystemDownloadsDirectory_UsesKnownFolderAndFallsBackOnFailure()
+    {
+        string redirected = @"D:\MovedUsers\Demo\Downloads";
+        Assert.Equal(redirected, LocalSendDiscoveryService.ResolveSystemDownloadsDirectory(() => (0, redirected)));
+
+        string expectedFallback = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        Assert.Equal(expectedFallback, LocalSendDiscoveryService.ResolveSystemDownloadsDirectory(() => (unchecked((int)0x80004005), null)));
+        Assert.Equal(expectedFallback, LocalSendDiscoveryService.ResolveSystemDownloadsDirectory(() => (0, "   ")));
+        Assert.Equal(expectedFallback, LocalSendDiscoveryService.ResolveSystemDownloadsDirectory(() => (0, "relative\\Downloads")));
+        Assert.Equal(expectedFallback, LocalSendDiscoveryService.ResolveSystemDownloadsDirectory(() => throw new IOException("simulated")));
+
+        string actual = new LocalSendDiscoveryService().GetSystemDownloadsDirectory();
+        Assert.False(string.IsNullOrWhiteSpace(actual));
+        Assert.True(Path.IsPathFullyQualified(actual));
+    }
+
+    [Fact]
+    public void Discovery_EnumerateMsixCandidates_FindsStoreLocalSendConfigsAndDetectsDestination()
+    {
+        using var dir = new TempDirectory();
+        string localAppData = dir.FilePath("LocalAppData");
+        string msixPkg = Path.Combine(localAppData, "Packages", "org.localsend.LocalSend_1234567890abc");
+        string otherPkg = Path.Combine(localAppData, "Packages", "Microsoft.OtherApp_abcdef");
+        string receiveDir = dir.FilePath("ReceivedFromPhone");
+        Directory.CreateDirectory(receiveDir);
+        Directory.CreateDirectory(otherPkg);
+
+        string sharedPrefs = Path.Combine(msixPkg, "LocalCache", "Roaming", "org.localsend", "localsend_app", "shared_preferences.json");
+        string settingsJson = Path.Combine(msixPkg, "LocalCache", "Roaming", "LocalSend", "LocalSend", "settings.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(sharedPrefs)!);
+        File.WriteAllText(sharedPrefs, $$"""{"flutter.ls_destination": {{JsonSerializer.Serialize(receiveDir)}}}""");
+
+        var candidates = LocalSendDiscoveryService.EnumerateMsixCandidates(localAppData).ToList();
+        Assert.Equal(2, candidates.Count);
+        Assert.Contains(candidates, c => string.Equals(c.File, sharedPrefs, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(candidates, c => string.Equals(c.File, settingsJson, StringComparison.OrdinalIgnoreCase));
+
+        var probe = LocalSendDiscoveryService.DetectReceiveDirectory(candidates, () => dir.FilePath("FallbackDownloads"));
+        Assert.Equal(receiveDir, probe.DetectedPath);
+        Assert.True(probe.DirectoryExists);
+        Assert.Contains("shared_preferences.json", probe.SourceDescription);
     }
 }

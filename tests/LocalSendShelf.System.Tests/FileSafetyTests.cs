@@ -423,6 +423,196 @@ public sealed class FileSafetyTests
         Assert.True(await staResult.Task.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
+    [Fact]
+    public void RecycleOperationFlags_ExcludesWantNukeWarningAndEnforcesSilentRecycle()
+    {
+        const uint fofWantNukeWarning = 0x00004000;
+        const uint fofSilent = 0x00000004;
+        const uint fofNoConfirmation = 0x00000010;
+        const uint fofAllowUndo = 0x00000040;
+        const uint fofNoErrorUi = 0x00000400;
+        const uint fofxRecycleOnDelete = 0x00080000;
+        const uint fofxEarlyFailure = 0x00100000;
+
+        uint flags = FileSafetyService.RecycleOperationFlags;
+        Assert.Equal(0u, flags & fofWantNukeWarning);
+        Assert.Equal(fofAllowUndo, flags & fofAllowUndo);
+        Assert.Equal(fofSilent, flags & fofSilent);
+        Assert.Equal(fofNoConfirmation, flags & fofNoConfirmation);
+        Assert.Equal(fofNoErrorUi, flags & fofNoErrorUi);
+        Assert.Equal(fofxRecycleOnDelete, flags & fofxRecycleOnDelete);
+        Assert.Equal(fofxEarlyFailure, flags & fofxEarlyFailure);
+    }
+
+    [Fact]
+    public void NukeOnDelete_ParsesVolumeGuidAndTripsCircuitBreakerWhenEnabled()
+    {
+        const string sampleGuid = "{12345678-1234-1234-1234-1234567890ab}";
+        Assert.Equal(sampleGuid, FileSafetyService.TryExtractVolumeGuid($@"\\?\Volume{sampleGuid}\"));
+        Assert.Null(FileSafetyService.TryExtractVolumeGuid(null));
+        Assert.Null(FileSafetyService.TryExtractVolumeGuid(@"\\?\Volume{not-a-guid}\"));
+        Assert.Null(FileSafetyService.TryExtractVolumeGuid(@"C:\"));
+
+        using var dir = new TempDirectory();
+        string root = Path.GetPathRoot(dir.Root)!;
+        string? liveGuid = FileSafetyService.TryGetVolumeGuid(root);
+        Assert.NotNull(liveGuid);
+        Assert.True(Guid.TryParse(liveGuid, out _));
+
+        Assert.True(FileSafetyService.IsVolumeNukeOnDeleteEnabled(root, _ => sampleGuid, _ => 1));
+        Assert.True(FileSafetyService.IsVolumeNukeOnDeleteEnabled(root, _ => sampleGuid, _ => 1u));
+        Assert.True(FileSafetyService.IsVolumeNukeOnDeleteEnabled(root, _ => sampleGuid, _ => 1L));
+        Assert.False(FileSafetyService.IsVolumeNukeOnDeleteEnabled(root, _ => sampleGuid, _ => 0));
+        Assert.False(FileSafetyService.IsVolumeNukeOnDeleteEnabled(root, _ => sampleGuid, _ => null));
+        Assert.False(FileSafetyService.IsVolumeNukeOnDeleteEnabled(root, _ => null, _ => 1));
+        Assert.False(FileSafetyService.IsVolumeNukeOnDeleteEnabled(
+            root, _ => sampleGuid, _ => throw new UnauthorizedAccessException("simulated")));
+    }
+
+    [Fact]
+    public void NormalizePath_AcceptsDriveAndUncWithCommasWhileRejectingUnsafePaths()
+    {
+        Assert.Equal(@"C:\Users\Demo\photo, 1.jpg", FileSafetyService.NormalizePath(@"C:\Users\Demo\photo, 1.jpg"));
+        Assert.Equal(
+            @"\\nas-server\Photos Share\2026, Hangzhou\IMG_001, 原图.jpg",
+            FileSafetyService.NormalizePath(@"\\nas-server\Photos Share\2026, Hangzhou\IMG_001, 原图.jpg"));
+
+        Assert.Null(FileSafetyService.NormalizePath(null));
+        Assert.Null(FileSafetyService.NormalizePath("   "));
+        Assert.Null(FileSafetyService.NormalizePath(@"relative\photo.jpg"));
+        Assert.Null(FileSafetyService.NormalizePath(@"C:\Users\Demo\*.jpg"));
+        Assert.Null(FileSafetyService.NormalizePath(@"C:\Users\Demo\photo.jpg:ads"));
+        Assert.Null(FileSafetyService.NormalizePath(@"\\?\C:\Users\Demo\photo.jpg"));
+        Assert.Null(FileSafetyService.NormalizePath(@"\\.\PhysicalDrive0"));
+        Assert.Null(FileSafetyService.NormalizePath(@"\\server\share\file:stream.jpg"));
+    }
+
+    [Fact]
+    public void RevealResolvedPathCore_PassesUncWithCommaToShellApiFirst()
+    {
+        const string uncWithComma = @"\\fileserver\Team Photos\Album, 2026\IMG_001, 风景.jpg";
+
+        string? shellTarget = null;
+        string? fallbackTarget = null;
+        FileSafetyService.RevealResolvedPathCore(
+            uncWithComma,
+            p => { shellTarget = p; return 0; },
+            p => fallbackTarget = p);
+
+        Assert.Equal(uncWithComma, shellTarget);
+        Assert.Null(fallbackTarget);
+
+        shellTarget = null;
+        fallbackTarget = null;
+        FileSafetyService.RevealResolvedPathCore(
+            uncWithComma,
+            p => { shellTarget = p; return unchecked((int)0x80004005); },
+            p => fallbackTarget = p);
+
+        Assert.Equal(uncWithComma, shellTarget);
+        Assert.Equal(uncWithComma, fallbackTarget);
+    }
+
+    [Fact]
+    public async Task DispatchRevealInExplorerAsync_RunsOnBackgroundStaWithoutBlockingCallerSta()
+    {
+        using var dir = new TempDirectory();
+        string file = dir.CreateFile("reveal, async.jpg");
+
+        var callerDone = new TaskCompletionSource<(int CallerId, int WorkerId, ApartmentState WorkerState, long DispatchMs, Task WorkerTask)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var callerThread = new Thread(() =>
+        {
+            try
+            {
+                int callerId = Environment.CurrentManagedThreadId;
+                int workerId = 0;
+                var workerState = ApartmentState.Unknown;
+
+                var sw = global::System.Diagnostics.Stopwatch.StartNew();
+                Task workerTask = FileSafetyService.DispatchRevealInExplorerAsync(
+                    file,
+                    _ =>
+                    {
+                        workerId = Environment.CurrentManagedThreadId;
+                        workerState = Thread.CurrentThread.GetApartmentState();
+                        Thread.Sleep(150);
+                        return 0;
+                    },
+                    _ => { });
+                sw.Stop();
+
+                workerTask.GetAwaiter().GetResult();
+                callerDone.SetResult((callerId, workerId, workerState, sw.ElapsedMilliseconds, workerTask));
+            }
+            catch (Exception ex)
+            {
+                callerDone.SetException(ex);
+            }
+        })
+        {
+            IsBackground = true
+        };
+        callerThread.SetApartmentState(ApartmentState.STA);
+        callerThread.Start();
+
+        var result = await callerDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotEqual(result.CallerId, result.WorkerId);
+        Assert.Equal(ApartmentState.STA, result.WorkerState);
+        Assert.True(result.DispatchMs < 120, $"Dispatch should not block caller STA thread (took {result.DispatchMs}ms).");
+
+        // Unhandled exception in fallback must be safely swallowed without faulting the task.
+        await FileSafetyService.DispatchRevealInExplorerAsync(
+            file,
+            _ => unchecked((int)0x80004005),
+            _ => throw new InvalidOperationException("Simulated explorer launch failure"))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task TryExtractShellPreviewAsync_ExtractsCachesAndHandlesInvalidInputsSafely()
+    {
+        using var dir = new TempDirectory();
+        string cacheRoot = dir.FilePath("cache");
+
+        // Invalid, missing, or canceled inputs must return null and never throw.
+        Assert.Null(await _service.TryExtractShellPreviewAsync("", cacheRoot));
+        Assert.Null(await _service.TryExtractShellPreviewAsync(dir.FilePath("missing.pdf"), cacheRoot));
+        Assert.Null(await _service.TryExtractShellPreviewAsync(dir.CreateFile("canceled.txt"), cacheRoot, 128, new CancellationToken(true)));
+        Assert.Null(await _service.TryExtractShellPreviewAsync(dir.CreateFile("nocache.txt"), ""));
+
+        string docFile = dir.FilePath("sample, report.txt");
+        File.WriteAllText(docFile, "LocalSend Shelf shell icon preview test");
+
+        string? firstPreview = await _service.TryExtractShellPreviewAsync(docFile, cacheRoot, maxPixelSize: 128);
+        Assert.NotNull(firstPreview);
+        Assert.True(File.Exists(firstPreview));
+        Assert.Contains(Path.Combine(cacheRoot, "shell-icons"), firstPreview, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(".png", firstPreview, StringComparison.OrdinalIgnoreCase);
+
+        byte[] pngBytes = File.ReadAllBytes(firstPreview);
+        Assert.True(pngBytes.Length > 8);
+        Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, pngBytes[..8]);
+
+        // Second call hits the disk cache directly without regenerating the file.
+        DateTime firstWriteTime = File.GetLastWriteTimeUtc(firstPreview);
+        string? cachedPreview = await _service.TryExtractShellPreviewAsync(docFile, cacheRoot, maxPixelSize: 128);
+        Assert.Equal(firstPreview, cachedPreview);
+        Assert.Equal(firstWriteTime, File.GetLastWriteTimeUtc(firstPreview));
+
+        // Modifying the file changes size/timestamp and produces a distinct cache key.
+        File.WriteAllText(docFile, "LocalSend Shelf shell icon preview test - updated content");
+        File.SetLastWriteTimeUtc(docFile, DateTime.UtcNow.AddSeconds(5));
+        string? updatedPreview = await _service.TryExtractShellPreviewAsync(docFile, cacheRoot, maxPixelSize: 128);
+        Assert.NotNull(updatedPreview);
+        Assert.NotEqual(firstPreview, updatedPreview);
+        Assert.True(File.Exists(updatedPreview));
+
+        // No stray .tmp files left behind in shell-icons cache folder.
+        Assert.Empty(Directory.GetFiles(Path.Combine(cacheRoot, "shell-icons"), "*.tmp"));
+    }
+
     private sealed class ShellItem(string path) : FileSafetyService.IShellItem
     {
         public int GetDisplayName(uint format, out string result)
