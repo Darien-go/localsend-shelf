@@ -7,11 +7,16 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using LocalSendShelf.Core.Abstractions;
+using LocalSendShelf.Core.Localization;
 
 namespace LocalSendShelf.UI;
 
 public partial class ShelfWindow : Window
 {
+    internal const long OutsideClickGraceMs = 500;
+    private const int VkLButton = 0x01;
+    private const int VkRButton = 0x02;
+
     private readonly ShelfShellCoordinator _shell;
     private readonly IWindowIntegrationService _integration;
     private readonly DispatcherTimer _idle = new() { Interval = TimeSpan.FromMilliseconds(50) };
@@ -19,6 +24,7 @@ public partial class ShelfWindow : Window
     private nint _handle;
     private int _timeoutSeconds;
     private long _lastActive;
+    private long _presentedTick;
     private bool _menuOpen, _dragging, _pressed;
     private bool _repositioning, _repositionScheduled;
     private int _operations;
@@ -32,6 +38,7 @@ public partial class ShelfWindow : Window
         _shell = shell;
         _integration = integration;
         InitializeComponent();
+        ApplyLocalization();
         Rows.ItemsSource = rows;
         _toastTimer.Tick += (_, _) =>
         {
@@ -40,6 +47,19 @@ public partial class ShelfWindow : Window
         };
         _idle.Tick += CheckIdle;
         Closed += (_, _) => { _idle.Stop(); _toastTimer.Stop(); };
+    }
+
+    internal void ApplyLocalization()
+    {
+        KeepOpen.ToolTip = UiStrings.T("钉住面板，防止自动收起", "Pin shelf to keep open");
+        HeaderFolderButton.ToolTip = UiStrings.T("打开 LocalSend 接收文件夹", "Open LocalSend receive folder");
+        HeaderSettingsButton.ToolTip = UiStrings.T("偏好设置", "Settings");
+        HeaderHideButton.ToolTip = UiStrings.T("收起面板", "Hide shelf");
+        SubtitleLabel.Text = UiStrings.T(
+            "单击复制 (Ctrl+V) · 按住直接拖进微信/网页/文档",
+            "Click to copy (Ctrl+V) · Drag directly into apps");
+        FolderButton.Content = UiStrings.T("打开接收文件夹", "Open receive folder");
+        ChangeFolderButton.Content = UiStrings.T("更改目录", "Change folder");
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -60,7 +80,9 @@ public partial class ShelfWindow : Window
 
     internal void Present()
     {
-        _lastActive = Environment.TickCount64;
+        long now = Environment.TickCount64;
+        _lastActive = now;
+        _presentedTick = now;
         if (IsVisible) return;
         if (_handle == 0)
             _handle = new WindowInteropHelper(this).EnsureHandle();
@@ -75,7 +97,7 @@ public partial class ShelfWindow : Window
             offset.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12, 0,
                 TimeSpan.FromMilliseconds(160)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
-        _pressed = IsAnyMouseButtonDown();
+        ConsumeMouseEdgeState();
         if (!IsPinned)
             _idle.Start();
         else
@@ -124,11 +146,15 @@ public partial class ShelfWindow : Window
         _timeoutSeconds = timeoutSeconds;
         CountLabel.Text = count.ToString();
         Empty.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        EmptyTitle.Text = directory == null ? "尚未设置接收目录" : "暂无新照片";
+        EmptyTitle.Text = directory == null
+            ? UiStrings.T("尚未设置接收目录", "No receive folder set")
+            : UiStrings.T("暂无新文件", "No files yet");
         EmptySubtext.Text = directory == null
-            ? "点击设置选择你的 LocalSend 接收文件夹"
-            : "用手机 LocalSend 传一张照片试试吧";
-        PathLabel.Text = directory == null ? "未监听目录" : $"监听：{directory}";
+            ? UiStrings.T("点击设置选择你的 LocalSend 接收文件夹", "Open Settings to choose your LocalSend receive folder")
+            : UiStrings.T("用手机 LocalSend 传张照片或文件试试吧", "Send a photo or file from LocalSend to see it here");
+        PathLabel.Text = directory == null
+            ? UiStrings.T("未监听目录", "Not watching")
+            : UiStrings.T($"监听：{directory}", $"Watching: {directory}");
         PathLabel.ToolTip = directory;
         PolicyLabel.Text = policySummary;
         FolderButton.IsEnabled = directory != null;
@@ -146,19 +172,21 @@ public partial class ShelfWindow : Window
 
     private void CheckIdle(object? sender, EventArgs e)
     {
-        bool down = IsAnyMouseButtonDown();
-        bool click = down && !_pressed;
-        _pressed = down;
+        long now = Environment.TickCount64;
+        bool click = PollMouseClick();
         if (IsPinned || _dragging || _menuOpen || _operations > 0 || IsMouseOver || _candidate != null)
         {
-            _lastActive = Environment.TickCount64;
+            _lastActive = now;
             return;
         }
 
+        // Protect newly presented shelves for 500ms so an in-progress click in another app never immediately dismisses it.
+        bool inGraceWindow = now - _presentedTick < OutsideClickGraceMs;
+
         // A taskbar or tray-overflow click may itself be a tray toggle. Leave that click to the tray service.
-        bool clickedOutsideAboveTaskbar = click && IsCursorOutsideAboveTaskbar();
+        bool clickedOutsideAboveTaskbar = !inGraceWindow && click && IsCursorOutsideAboveTaskbar();
         if (clickedOutsideAboveTaskbar
-            || Environment.TickCount64 - _lastActive >= _timeoutSeconds * 1000L)
+            || now - _lastActive >= _timeoutSeconds * 1000L)
         {
             if (clickedOutsideAboveTaskbar)
                 _shell.RecordAutoCollapseByOutsideClick();
@@ -166,8 +194,28 @@ public partial class ShelfWindow : Window
         }
     }
 
-    private static bool IsAnyMouseButtonDown()
-        => (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0;
+    private void ConsumeMouseEdgeState()
+    {
+        short left = GetAsyncKeyState(VkLButton);
+        short right = GetAsyncKeyState(VkRButton);
+        _pressed = (left & 0x8000) != 0 || (right & 0x8000) != 0;
+    }
+
+    private bool PollMouseClick()
+    {
+        short left = GetAsyncKeyState(VkLButton);
+        short right = GetAsyncKeyState(VkRButton);
+        return DetectMouseClick(left, right, ref _pressed);
+    }
+
+    internal static bool DetectMouseClick(short leftState, short rightState, ref bool wasDown)
+    {
+        bool isDown = (leftState & 0x8000) != 0 || (rightState & 0x8000) != 0;
+        bool activeOrEdge = (leftState & 0x8001) != 0 || (rightState & 0x8001) != 0;
+        bool clicked = !wasDown && activeOrEdge;
+        wasDown = isDown;
+        return clicked;
+    }
 
     private bool IsCursorOutsideAboveTaskbar()
     {
@@ -175,14 +223,8 @@ public partial class ShelfWindow : Window
             return false;
         if (_handle == 0 || !GetCursorPos(out var pt) || !GetWindowRect(_handle, out var rect))
             return false;
-        bool Inside(NativeRect r) => pt.X >= r.Left && pt.X < r.Right && pt.Y >= r.Top && pt.Y < r.Bottom;
-        bool OnTaskbar(nint handle) => handle != 0 && GetWindowRect(handle, out var bounds) && Inside(bounds);
-        if (Inside(rect) || OnTaskbar(FindWindowW("Shell_TrayWnd", null))) return false;
-
-        nint secondary = 0;
-        while ((secondary = FindWindowExW(0, secondary, "Shell_SecondaryTrayWnd", null)) != 0)
-            if (OnTaskbar(secondary)) return false;
-        return true;
+        bool insideShelf = pt.X >= rect.Left && pt.X < rect.Right && pt.Y >= rect.Top && pt.Y < rect.Bottom;
+        return !insideShelf;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -202,12 +244,6 @@ public partial class ShelfWindow : Window
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetWindowRect(nint hWnd, out NativeRect lpRect);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern nint FindWindowW(string lpClassName, string? lpWindowName);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern nint FindWindowExW(nint parent, nint after, string className, string? windowName);
-
     private void MenuOpening(object sender, RoutedEventArgs e) => _menuOpen = true;
     private void MenuClosing(object sender, RoutedEventArgs e)
     {
@@ -224,7 +260,7 @@ public partial class ShelfWindow : Window
         }
         else if (IsVisible)
         {
-            _pressed = IsAnyMouseButtonDown();
+            ConsumeMouseEdgeState();
             _idle.Start();
         }
     }
@@ -250,7 +286,7 @@ public partial class ShelfWindow : Window
         e.Handled = true;
     }
 
-    // Photo card surface: short click = copy immediately, hold + move = drag out (just like LocalSendHelper!)
+    // Card surface: short click = copy immediately, hold + move = drag out
     private void BeginCardInteraction(object sender, MouseButtonEventArgs e)
     {
         if (_dragging) return;
@@ -277,7 +313,7 @@ public partial class ShelfWindow : Window
         var clickPhoto = _allowClickToCopy && _candidate is [var single] ? single : null;
         CancelCandidate();
         if (clickPhoto != null && !_dragging)
-            await Run(() => _shell.Copy(clickPhoto), "复制失败，请稍后重试");
+            await Run(() => _shell.Copy(clickPhoto), UiStrings.T("复制失败，请稍后重试", "Copy failed. Please try again."));
     }
 
     protected override void OnLostMouseCapture(MouseEventArgs e)
@@ -305,35 +341,40 @@ public partial class ShelfWindow : Window
         try
         {
             var task = _shell.PrepareDrag(photos);
-            if (await Task.WhenAny(task, Task.Delay(180)) != task) Notify("正在准备兼容图片，请保持按住…");
+            if (await Task.WhenAny(task, Task.Delay(180)) != task)
+                Notify(UiStrings.T("正在准备文件，请保持按住…", "Preparing files — keep holding…"));
             var (paths, missingCount, failedCount) = await task;
             if (!IsVisible) return;
             string issue = (missingCount, failedCount) switch
             {
                 (0, 0) => "",
-                (_, 0) => $"{missingCount} 张原图已不在接收文件夹",
-                (0, _) => $"{failedCount} 张图片转换或准备失败",
-                _ => $"{missingCount} 张原图缺失，{failedCount} 张转换或准备失败"
+                (_, 0) => UiStrings.T($"{missingCount} 项原文件已不在接收文件夹", $"{missingCount} file(s) are no longer in the receive folder"),
+                (0, _) => UiStrings.T($"{failedCount} 项文件转换或准备失败", $"{failedCount} file(s) failed to prepare"),
+                _ => UiStrings.T($"{missingCount} 项缺失，{failedCount} 项准备失败", $"{missingCount} missing, {failedCount} failed to prepare")
             };
             if (paths.Length == 0)
             {
-                Notify(issue.Length == 0 ? "架子内容已变化，请重新选择" : $"{issue}，无法拖出");
+                Notify(issue.Length == 0
+                    ? UiStrings.T("架子内容已变化，请重新选择", "Shelf items changed — please select again")
+                    : UiStrings.T($"{issue}，无法拖出", $"{issue} — unable to drag"));
                 return;
             }
             if (!IsMouseCaptured || Mouse.LeftButton != MouseButtonState.Pressed)
             {
-                Notify(issue.Length == 0 ? "图片已就绪，请再次拖动" : $"{issue}，请重新拖动其余图片");
+                Notify(issue.Length == 0
+                    ? UiStrings.T("文件已就绪，请再次拖动", "Files ready — drag again")
+                    : UiStrings.T($"{issue}，请重新拖动其余文件", $"{issue} — drag again for the rest"));
                 return;
             }
             ReleaseMouseCapture();
             if (issue.Length > 0)
-                Notify($"{issue}，仅拖出其余 {paths.Length} 张");
+                Notify(UiStrings.T($"{issue}，仅拖出其余 {paths.Length} 项", $"{issue} — dragging remaining {paths.Length}"));
             else
                 Toast.Visibility = Visibility.Collapsed;
             _shell.StartDrag(paths);
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { Notify("图片准备失败，请检查原图后重试"); }
+        catch (Exception) { Notify(UiStrings.T("文件准备失败，请检查原文件后重试", "Failed to prepare files. Please try again.")); }
         finally
         {
             CancelCandidate();
@@ -356,19 +397,19 @@ public partial class ShelfWindow : Window
     }
 
     private async void CopyClick(object sender, RoutedEventArgs e) =>
-        await Run(() => _shell.Copy(Selection(sender).Single()), "复制失败，请稍后重试");
+        await Run(() => _shell.Copy(Selection(sender).Single()), UiStrings.T("复制失败，请稍后重试", "Copy failed. Please try again."));
 
     private void PinClick(object sender, RoutedEventArgs e) => _shell.TogglePin(Selection(sender).Single());
 
     private async void RemoveClick(object sender, RoutedEventArgs e) =>
-        await Run(() => _shell.Remove(Selection(sender), false), "移出失败");
+        await Run(() => _shell.Remove(Selection(sender), false), UiStrings.T("移出失败", "Failed to remove"));
 
     private async void RecycleClick(object sender, RoutedEventArgs e) =>
-        await Run(() => _shell.Remove(Selection(sender), true), "未能移入回收站，原图已保留");
+        await Run(() => _shell.Remove(Selection(sender), true), UiStrings.T("未能移入回收站，原文件已保留", "Could not move to Recycle Bin — files kept"));
 
     private void RevealClick(object sender, RoutedEventArgs e)
     {
         try { _shell.Reveal(Selection(sender).Single()); }
-        catch (Exception) { Notify("无法定位原图，请检查接收文件夹"); }
+        catch (Exception) { Notify(UiStrings.T("无法定位原文件，请检查接收文件夹", "Unable to locate file in Explorer")); }
     }
 }

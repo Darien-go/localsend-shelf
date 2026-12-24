@@ -23,7 +23,7 @@
                     <!-- Drag all pill in LocalSend Teal -->
                     <Border x:Name="DragAllPill" Margin="10,0,0,0" Padding="10,4.5" CornerRadius="10"
                             Background="{DynamicResource Tint}" BorderBrush="{DynamicResource TintBorder}"
-                            BorderThickness="1" Cursor="Hand" ToolTip="按住拖动即可一次性拖出本轮全部图片"
+                            BorderThickness="1" Cursor="Hand" ToolTip="{Binding DragAllTooltip}"
                             MouseLeftButtonDown="BeginDrag" VerticalAlignment="Center"
                             Visibility="{Binding CanDragAll, Converter={StaticResource VisibleIf}}">
                         <StackPanel Orientation="Horizontal">
@@ -36,9 +36,9 @@
 
                     <!-- Secondary batch actions on the right -->
                     <Button DockPanel.Dock="Right" Style="{StaticResource BatchDangerAction}"
-                            Content="回收站" ToolTip="将本轮原图移入 Windows 回收站" Click="RecycleClick"/>
+                            Content="{Binding RecycleLabel}" ToolTip="{Binding RecycleTooltip}" Click="RecycleClick"/>
                     <Button DockPanel.Dock="Right" Style="{StaticResource BatchAction}" Margin="0,0,2,0"
-                            Content="移出" ToolTip="仅从面板移出本轮，保留电脑原图" Click="RemoveClick"/>
+                            Content="{Binding RemoveLabel}" ToolTip="{Binding RemoveTooltip}" Click="RemoveClick"/>
                 </DockPanel>
                 <DataTemplate.Triggers>
                     <Trigger SourceName="DragAllPill" Property="IsMouseOver" Value="True">
@@ -49,7 +49,7 @@
                 </DataTemplate.Triggers>
             </DataTemplate>
 
-            <!-- Photo card matching LocalSendHelper's dark slate card + teal hover border -->
+            <!-- Photo / generic file card matching LocalSend dark slate + teal hover border -->
             <DataTemplate DataType="{x:Type local:PhotoViewModel}">
                 <Border x:Name="Card" Height="162" Margin="4" CornerRadius="12"
                         Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}"
@@ -57,11 +57,11 @@
                     <Border.ContextMenu>
                         <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}"
                                      Opened="MenuOpening" Closed="MenuClosing">
-                            <MenuItem Header="复制图片（直接 Ctrl+V 粘贴）" Click="CopyClick"/>
-                            <MenuItem Header="钉住 / 取消钉住" Click="PinClick"/>
-                            <MenuItem Header="在文件夹中定位" Click="RevealClick"/>
-                            <MenuItem Header="仅从面板移出（保留原图）" Click="RemoveClick"/>
-                            <MenuItem Header="移入 Windows 回收站" Click="RecycleClick"/>
+                            <MenuItem Header="{Binding MenuCopyHeader}" Click="CopyClick"/>
+                            <MenuItem Header="{Binding MenuPinHeader}" Click="PinClick"/>
+                            <MenuItem Header="{Binding MenuRevealHeader}" Click="RevealClick"/>
+                            <MenuItem Header="{Binding MenuRemoveHeader}" Click="RemoveClick"/>
+                            <MenuItem Header="{Binding MenuRecycleHeader}" Click="RecycleClick"/>
                         </ContextMenu>
                     </Border.ContextMenu>
 
@@ -71,25 +71,48 @@
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Top photo preview (click to copy, hold & drag to drop!) -->
+                        <!-- Top preview (click to copy, hold & drag to drop!) -->
                         <Border Grid.Row="0" Background="{DynamicResource SurfaceSubtle}"
                                 CornerRadius="11,11,0,0" ClipToBounds="True"
                                 MouseLeftButtonDown="BeginCardInteraction">
                             <Grid>
-                                <TextBlock x:Name="Placeholder" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                           Foreground="{DynamicResource Subtle}" Text="加载中…" FontSize="11"/>
-                                <Border CornerRadius="11,11,0,0" RenderOptions.BitmapScalingMode="Fant">
+                                <!-- Image loading / error placeholder -->
+                                <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource Subtle}" Text="{Binding PlaceholderText}"
+                                           FontSize="11"
+                                           Visibility="{Binding ShowPlaceholder, Converter={StaticResource VisibleIf}}"/>
+
+                                <!-- Image thumbnail preview (full-bleed UniformToFill) -->
+                                <Border CornerRadius="11,11,0,0" RenderOptions.BitmapScalingMode="Fant"
+                                        Visibility="{Binding ShowImagePreview, Converter={StaticResource VisibleIf}}">
                                     <Border.Background>
                                         <ImageBrush ImageSource="{Binding Preview}" Stretch="UniformToFill"/>
                                     </Border.Background>
                                 </Border>
 
-                                <!-- Top-left subtle tags: HEIC + Pinned -->
+                                <!-- Non-image Shell thumbnail / icon preview (centered Uniform, never cropped) -->
+                                <Image Source="{Binding Preview}" Stretch="Uniform" Margin="16,12"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       RenderOptions.BitmapScalingMode="HighQuality"
+                                       Visibility="{Binding ShowShellPreview, Converter={StaticResource VisibleIf}}"/>
+
+                                <!-- Non-image refined extension badge fallback -->
+                                <Border HorizontalAlignment="Center" VerticalAlignment="Center"
+                                        Padding="14,7" CornerRadius="10"
+                                        Background="{DynamicResource Tint}"
+                                        BorderBrush="{DynamicResource TintBorder}" BorderThickness="1"
+                                        Visibility="{Binding ShowFileBadge, Converter={StaticResource VisibleIf}}">
+                                    <TextBlock Text="{Binding ExtensionBadge}" FontSize="15" FontWeight="Bold"
+                                               Foreground="{DynamicResource AccentLight}"/>
+                                </Border>
+
+                                <!-- Top-left subtle tags: HEIC / file extension + Pinned -->
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Top"
                                             Margin="6" IsHitTestVisible="False">
                                     <Border Background="{DynamicResource TagBg}" CornerRadius="5" Padding="5,1.5" Margin="0,0,4,0"
-                                            Visibility="{Binding Item.IsHeic, Converter={StaticResource VisibleIf}}">
-                                        <TextBlock Text="HEIC" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource AccentLight}"/>
+                                            Visibility="{Binding ShowTopLeftFormatTag, Converter={StaticResource VisibleIf}}">
+                                        <TextBlock Text="{Binding TopLeftTagText}" FontSize="9.5" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource AccentLight}"/>
                                     </Border>
                                     <Border Background="{DynamicResource Accent}" CornerRadius="5" Padding="4,2"
                                             Visibility="{Binding Item.IsPinned, Converter={StaticResource VisibleIf}}">
@@ -98,16 +121,16 @@
                                     </Border>
                                 </StackPanel>
 
-                                <!-- Top-right compact micro-actions shown only on hover (never covers photo center!) -->
+                                <!-- Top-right compact micro-actions shown only on hover (never covers preview center!) -->
                                 <StackPanel x:Name="HoverTools" Orientation="Horizontal" HorizontalAlignment="Right"
                                             VerticalAlignment="Top" Margin="6" Visibility="Collapsed">
                                     <ToggleButton Style="{StaticResource CardMicroPin}" Content="&#xE718;" Click="PinClick"
                                                   IsChecked="{Binding Item.IsPinned, Mode=OneWay}" Margin="0,0,3,0"
-                                                  ToolTip="钉住，防止定时移出或清理"/>
+                                                  ToolTip="{Binding PinTooltip}"/>
                                     <Button Style="{StaticResource CardMicroIcon}" Content="&#xE738;" Click="RemoveClick"
-                                            Margin="0,0,3,0" ToolTip="仅移出面板，保留原图"/>
+                                            Margin="0,0,3,0" ToolTip="{Binding RemoveTooltip}"/>
                                     <Button Style="{StaticResource CardMicroDanger}" Content="&#xE74D;" Click="RecycleClick"
-                                            ToolTip="移入 Windows 回收站"/>
+                                            ToolTip="{Binding RecycleTooltip}"/>
                                 </StackPanel>
                             </Grid>
                         </Border>
@@ -119,7 +142,8 @@
                                        FontSize="11" TextTrimming="CharacterEllipsis"/>
                             <DockPanel Margin="0,5,0,0">
                                 <Button DockPanel.Dock="Right" Style="{StaticResource CardMiniPill}"
-                                        Content="复制" Click="CopyClick" ToolTip="复制图片（也可直接单击卡片复制）"/>
+                                        Content="{Binding CopyActionLabel}" Click="CopyClick"
+                                        ToolTip="{Binding CopyActionTooltip}"/>
                                 <TextBlock Text="{Binding MetaText}" Foreground="{DynamicResource Muted}"
                                            FontSize="10" TextTrimming="CharacterEllipsis"
                                            VerticalAlignment="Center" Margin="0,0,4,0"/>
@@ -133,12 +157,6 @@
                         <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource CardHoverBorder}"/>
                         <Setter TargetName="HoverTools" Property="Visibility" Value="Visible"/>
                     </Trigger>
-                    <DataTrigger Binding="{Binding Item.Status}" Value="Ready">
-                        <Setter TargetName="Placeholder" Property="Visibility" Value="Collapsed"/>
-                    </DataTrigger>
-                    <DataTrigger Binding="{Binding Item.Status}" Value="Failed">
-                        <Setter TargetName="Placeholder" Property="Text" Value="无法预览"/>
-                    </DataTrigger>
                 </DataTemplate.Triggers>
             </DataTemplate>
 
@@ -171,19 +189,16 @@
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                         <ToggleButton x:Name="KeepOpen" Style="{StaticResource HeaderPinPill}" Content="&#xE718;"
                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
-                                      Width="28" Height="26" Padding="0" Click="KeepOpenClick" Margin="0,0,4,0"
-                                      ToolTip="钉住面板，防止自动收起"/>
+                                      Width="28" Height="26" Padding="0" Click="KeepOpenClick" Margin="0,0,4,0"/>
                         <Button x:Name="HeaderFolderButton" Style="{StaticResource HeaderPill}" Content="&#xE8B7;"
                                 FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
-                                Width="28" Height="26" Padding="0" Click="FolderClick" Margin="0,0,4,0"
-                                ToolTip="打开 LocalSend 接收文件夹"/>
-                        <Button Style="{StaticResource HeaderPill}" Content="&#xE713;"
+                                Width="28" Height="26" Padding="0" Click="FolderClick" Margin="0,0,4,0"/>
+                        <Button x:Name="HeaderSettingsButton" Style="{StaticResource HeaderPill}" Content="&#xE713;"
                                 FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
-                                Width="28" Height="26" Padding="0" Click="SettingsClick" Margin="0,0,4,0"
-                                ToolTip="偏好设置"/>
-                        <Button Style="{StaticResource HeaderPill}" Content="&#xE711;"
+                                Width="28" Height="26" Padding="0" Click="SettingsClick" Margin="0,0,4,0"/>
+                        <Button x:Name="HeaderHideButton" Style="{StaticResource HeaderPill}" Content="&#xE711;"
                                 FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11"
-                                Width="28" Height="26" Padding="0" Click="HideClick" ToolTip="收起面板"/>
+                                Width="28" Height="26" Padding="0" Click="HideClick"/>
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -204,11 +219,12 @@
                     </StackPanel>
                 </DockPanel>
 
-                <TextBlock Text="单击照片复制 (Ctrl+V) · 按住直接拖进微信/网页/文档"
-                           Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"/>
+                <TextBlock x:Name="SubtitleLabel"
+                           Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"
+                           TextTrimming="CharacterEllipsis"/>
             </StackPanel>
 
-            <!-- Row 1: Scrollable virtualized photo grid + Empty state + Teal Toast -->
+            <!-- Row 1: Scrollable virtualized grid + Empty state + Teal Toast -->
             <Grid Grid.Row="1" Margin="10,0,6,6">
                 <ItemsControl x:Name="Rows"
                               VirtualizingPanel.IsVirtualizing="True"
@@ -237,15 +253,15 @@
                         <TextBlock Text="&#xE91B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="22"
                                    Foreground="{DynamicResource AccentLight}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Grid>
-                    <TextBlock x:Name="EmptyTitle" Text="暂无新照片" Foreground="{DynamicResource InkSecondary}"
+                    <TextBlock x:Name="EmptyTitle" Foreground="{DynamicResource InkSecondary}"
                                FontSize="14.5" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,6"/>
-                    <TextBlock x:Name="EmptySubtext" Text="用手机 LocalSend 传一张照片试试吧"
+                    <TextBlock x:Name="EmptySubtext"
                                Foreground="{DynamicResource Subtle}" FontSize="12" TextAlignment="Center"
-                               HorizontalAlignment="Center"/>
+                               HorizontalAlignment="Center" TextWrapping="Wrap"/>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
-                        <Button x:Name="FolderButton" Content="打开接收文件夹" Style="{StaticResource Primary}"
+                        <Button x:Name="FolderButton" Style="{StaticResource Primary}"
                                 Focusable="False" Click="FolderClick"/>
-                        <Button Content="更改目录" Margin="8,0,0,0" Focusable="False" Click="SettingsClick"/>
+                        <Button x:Name="ChangeFolderButton" Margin="8,0,0,0" Focusable="False" Click="SettingsClick"/>
                     </StackPanel>
                 </StackPanel>
 
@@ -258,7 +274,7 @@
                 </Border>
             </Grid>
 
-            <!-- Row 2: Clean LocalSendHelper-style footer -->
+            <!-- Row 2: Clean footer -->
             <Border Grid.Row="2" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0"
                     Padding="16,8,16,10" Background="{DynamicResource FooterBg}" CornerRadius="0,0,11,11">
                 <DockPanel>

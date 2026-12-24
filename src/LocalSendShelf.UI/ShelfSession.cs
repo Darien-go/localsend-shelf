@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Windows.Media.Imaging;
+using LocalSendShelf.Core.Localization;
 using LocalSendShelf.Core.Models;
 
 namespace LocalSendShelf.UI;
@@ -45,9 +46,27 @@ internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPrope
     private readonly DateTimeOffset _started = started;
     public DateTimeOffset LastArrival { get; set; } = started;
     public List<PhotoViewModel> Photos { get; } = [];
-    public string Caption => $"{_started.LocalDateTime:HH:mm} · {Photos.Count} 张";
+
+    public string Caption
+    {
+        get
+        {
+            bool allImages = Photos.Count > 0 && Photos.All(p => p.Item.IsImage);
+            string time = _started.LocalDateTime.ToString("HH:mm");
+            return allImages
+                ? UiStrings.T($"{time} · {Photos.Count} 张", $"{time} · {Photos.Count} {(Photos.Count == 1 ? "photo" : "photos")}")
+                : UiStrings.T($"{time} · {Photos.Count} 项", $"{time} · {Photos.Count} {(Photos.Count == 1 ? "item" : "items")}");
+        }
+    }
+
     public bool CanDragAll => Photos.Count >= 2;
-    public string DragLabel => $"拖出本轮全部 ({Photos.Count})";
+    public string DragLabel => UiStrings.T($"拖出本轮全部 ({Photos.Count})", $"Drag all ({Photos.Count})");
+    public string DragAllTooltip => UiStrings.T("按住拖动即可一次性拖出本轮全部文件", "Hold and drag to drop all items in this batch");
+    public string RemoveLabel => UiStrings.T("移出", "Remove");
+    public string RemoveTooltip => UiStrings.T("仅从面板移出本轮，保留电脑原文件", "Remove batch from shelf (keep files)");
+    public string RecycleLabel => UiStrings.T("回收站", "Recycle");
+    public string RecycleTooltip => UiStrings.T("将本轮原文件移入 Windows 回收站", "Move batch files to Recycle Bin");
+
     public event PropertyChangedEventHandler? PropertyChanged;
     public void Refresh() => PropertyChanged?.Invoke(this, new(null));
 }
@@ -57,8 +76,49 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
     public ShelfBatchViewModel Batch { get; } = batch;
     public ShelfItem Item { get; private set; } = file.ToItem(batch.Id);
     public BitmapImage? Preview { get; private set; }
-    public string Hint => Item.ErrorMessage ?? Item.OriginalPath;
+
+    public bool IsNonImage => !Item.IsImage;
+    public bool ShowImagePreview => Item.IsImage && Preview != null;
+    public bool ShowShellPreview => !Item.IsImage && Preview != null;
+    public bool ShowFileBadge => !Item.IsImage && Preview == null;
+    public bool ShowPlaceholder => Item.IsImage && Item.Status != ShelfItemStatus.Ready;
+    public bool ShowTopLeftFormatTag => Item.IsHeic || !Item.IsImage;
+    public string TopLeftTagText => Item.IsHeic ? "HEIC" : ExtensionBadge;
+
+    public string ExtensionBadge
+    {
+        get
+        {
+            string ext = Item.Extension.TrimStart('.').Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(ext)) return "FILE";
+            return ext.Length <= 6 ? ext : ext[..6];
+        }
+    }
+
+    public string PlaceholderText => Item.Status == ShelfItemStatus.Failed
+        ? UiStrings.T("无法预览", "No preview")
+        : UiStrings.T("加载中…", "Loading…");
+
+    public string Hint => Item.Status == ShelfItemStatus.Failed
+        ? UiStrings.T("预览失败，右键可在文件夹中查看原图", "Preview failed — right-click to open folder")
+        : (Item.ErrorMessage ?? Item.OriginalPath);
+
     public string MetaText => $"{FormatSize(Item.FileSizeBytes)} · {FormatTime(Item.ArrivedAt.LocalDateTime)}";
+    public string CopyActionLabel => UiStrings.T("复制", "Copy");
+    public string CopyActionTooltip => Item.IsImage
+        ? UiStrings.T("复制图片（也可直接单击卡片复制）", "Copy image (or click card)")
+        : UiStrings.T("复制文件（也可直接单击卡片复制）", "Copy file (or click card)");
+    public string MenuCopyHeader => Item.IsImage
+        ? UiStrings.T("复制图片（直接 Ctrl+V 粘贴）", "Copy image (Ctrl+V)")
+        : UiStrings.T("复制文件（直接 Ctrl+V 粘贴）", "Copy file (Ctrl+V)");
+    public string MenuPinHeader => UiStrings.T("钉住 / 取消钉住", "Pin / Unpin");
+    public string MenuRevealHeader => UiStrings.T("在文件夹中定位", "Show in Explorer");
+    public string MenuRemoveHeader => UiStrings.T("仅从面板移出（保留原文件）", "Remove from shelf (keep file)");
+    public string MenuRecycleHeader => UiStrings.T("移入 Windows 回收站", "Move to Recycle Bin");
+    public string PinTooltip => UiStrings.T("钉住，防止定时移出或清理", "Pin to skip auto-dismiss & recycle");
+    public string RemoveTooltip => UiStrings.T("仅移出面板，保留原文件", "Remove from shelf only");
+    public string RecycleTooltip => UiStrings.T("移入 Windows 回收站", "Move to Recycle Bin");
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
     private static string FormatSize(long bytes) => bytes switch
@@ -72,9 +132,11 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
     {
         var today = DateTime.Today;
         if (local.Date == today) return local.ToString("HH:mm");
-        if (local.Date == today.AddDays(-1)) return "昨天 " + local.ToString("HH:mm");
+        if (local.Date == today.AddDays(-1)) return UiStrings.T("昨天 ", "Yesterday ") + local.ToString("HH:mm");
         return local.ToString("MM-dd HH:mm");
     }
+
+    public void Refresh() => PropertyChanged?.Invoke(this, new(null));
 
     public void TogglePin()
     {
@@ -88,10 +150,24 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
         Item = Item with
         {
             Status = preview == null ? ShelfItemStatus.Failed : ShelfItemStatus.Ready,
-            ErrorMessage = preview == null ? "预览失败，右键可在文件夹中查看原图" : null,
+            ErrorMessage = preview == null
+                ? UiStrings.T("预览失败，右键可在文件夹中查看原图", "Preview failed — right-click to open folder")
+                : null,
             ThumbnailPath = result?.ThumbnailPath,
             PixelWidth = result?.OriginalWidth ?? 0,
             PixelHeight = result?.OriginalHeight ?? 0
+        };
+        PropertyChanged?.Invoke(this, new(null));
+    }
+
+    public void SetFilePreview(string? thumbnailPath, BitmapImage? preview)
+    {
+        Preview = preview;
+        Item = Item with
+        {
+            Status = ShelfItemStatus.Ready,
+            ErrorMessage = null,
+            ThumbnailPath = thumbnailPath
         };
         PropertyChanged?.Invoke(this, new(null));
     }
@@ -152,7 +228,7 @@ internal sealed class ShelfSession
                 Remove([previous]);
             }
             var batch = _batches.FirstOrDefault();
-            if (batch == null || (file.ArrivedAt - batch.LastArrival).TotalSeconds > windowSeconds)
+            if (batch == null || Math.Abs((file.ArrivedAt - batch.LastArrival).TotalSeconds) > windowSeconds)
             {
                 batch = new(file.ArrivedAt);
                 _batches.Insert(0, batch);
@@ -195,6 +271,14 @@ internal sealed class ShelfSession
         _tracked.Clear();
         _batches.Clear();
         Rows.Clear();
+    }
+
+    public void RefreshLocalization()
+    {
+        foreach (var batch in _batches)
+            batch.Refresh();
+        foreach (var photo in _tracked.Values)
+            photo.Refresh();
     }
 
     public IReadOnlyList<PersistedShelfEntry> ExportSnapshot(IEnumerable<ShelfItem>? hiddenRecycleItems = null)
