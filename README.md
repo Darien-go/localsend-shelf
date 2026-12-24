@@ -61,12 +61,58 @@
 
 ## 快速上手（普通用户）
 
+<img src="docs/assets/install-guide.png" alt="LocalSend Shelf 三步安装与选包指南" width="100%" />
+
 在 **GitHub Releases** 提供两个 Windows 11 (x64) 绿色免安装版本，按需任选其一：
 
 | 版本 | 压缩包体积 | 适用人群 | 说明 |
 | :--- | :---: | :--- | :--- |
 | **离线免环境便携版**（普通用户推荐）<br/>`LocalSendShelf-v*-win-x64-portable.zip` | ~67 MB | **绝大多数 Windows 11 用户** | 内置完整 `.NET 10` 运行时，**解压双击即用**，无需另装任何运行库 |
 | **超轻量单文件版**（进阶推荐）<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | **~0.61 MB** | 已装 `.NET 10` 的开发者/进阶用户 | 零多余 `.dll`，仅唯一 `LocalSendShelf.exe`；缺运行时首次启动会提示官方安装链接 |
+
+### 懒人捷径：让 AI 助手帮你一键安装（复制即用）
+
+如果你不擅长手动找包、校验和解压，直接复制下面任意一段提示词，发给你的桌面 AI Agent（如 **Claude Code / Antigravity / Codex / Cursor**），它会自动从官方源下载、核对 SHA-256 并安全装好（完整三套提示词见 [docs/AI-INSTALL-PROMPTS.md](docs/AI-INSTALL-PROMPTS.md)）：
+
+<details>
+<summary><b>方式 A：仅安装 LocalSend Shelf（自动选包 + SHA-256 校验 + 启动）</b></summary>
+
+```text
+请帮我在当前 Windows 11 (x64) 电脑上下载并安装开源工具 LocalSend Shelf。请严格按以下步骤安全执行：
+
+1. 来源限定：只从官方 GitHub 仓库 https://github.com/Darien-go/localsend-shelf/releases/latest 获取最新版本（绝不使用第三方镜像）。
+2. 自动选包：先检查 `dotnet --list-runtimes` 是否已有 `Microsoft.WindowsDesktop.App 10.x`；有则下载 `*-win-x64-lightweight.zip`，没有则下载免环境便携版 `*-win-x64-portable.zip`。
+3. 完整性校验：同时下载同版本 `SHA256SUMS.txt` 并严格核对压缩包 SHA-256，不一致则立即中止。
+4. 解压并启动：解压到 `%LOCALAPPDATA%\Programs\LocalSendShelf`（不改动我的个人照片目录），独立启动 `LocalSendShelf.exe`，并告诉我如何在右下角 `^` 托盘区找到图标及开启开机自启。
+```
+
+</details>
+
+<details>
+<summary><b>方式 B：还没有 LocalSend？一键安装 LocalSend 电脑端本体</b></summary>
+
+```text
+请帮我在当前 Windows 11 电脑上安全安装开源局域网传输软件 LocalSend：
+
+1. 如未安装，优先通过 Windows 官方包管理器执行：`winget install --id LocalSend.LocalSend --exact --source winget --accept-package-agreements --accept-source-agreements`；若 winget 不可用，则从官方仓库 `https://github.com/localsend/localsend/releases/latest` 获取 Windows x64 安装包并在安装前告诉我版本号。
+2. 安装后启动一次 LocalSend，确认正常运行并告诉我默认文件接收目录。
+3. 最后提醒我在手机 App Store / 应用商店下载 LocalSend 并连接同一 Wi-Fi 即可互传照片。
+```
+
+</details>
+
+<details>
+<summary><b>方式 C：零基础一步到位（一条提示词同时配齐 LocalSend + LocalSend Shelf）</b></summary>
+
+```text
+请帮我在当前 Windows 11 (x64) 电脑上安全配齐 LocalSend（电脑端）和 LocalSend Shelf（图片中转架），只走官方渠道、不触碰我的个人文件：
+
+1. 安装 LocalSend：检查是否已装，未装则优先用 `winget install --id LocalSend.LocalSend --exact --source winget --accept-package-agreements --accept-source-agreements` 安装（无 winget 则走官方 GitHub `localsend/localsend` 最新 Windows x64 Release）。
+2. 安装 LocalSend Shelf：从 `https://github.com/Darien-go/localsend-shelf/releases/latest` 根据本机是否已有 `.NET 10 Desktop Runtime` 自动选择 `lightweight.zip` 或 `portable.zip`，下载 `SHA256SUMS.txt` 严格校验哈希通过后解压至 `%LOCALAPPDATA%\Programs\LocalSendShelf` 并启动。
+3. 用大白话告诉我两款软件的安装路径、接收照片目录，以及下一步如何用手机连同一 Wi-Fi 开始传图。
+```
+
+</details>
 
 ### 首次运行说明
 1. 下载后解压到任意常用文件夹，双击 `LocalSendShelf.exe`；
