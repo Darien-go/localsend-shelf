@@ -11,6 +11,18 @@ public interface IImagePipelineService
         CancellationToken ct = default);
 
     /// <summary>
+    /// Generate or return a cached thumbnail, and when a full-resolution HEIC fallback decode is performed,
+    /// reuse those decoded pixels in the same pass to also populate the compatible JPEG cache so the image
+    /// is never software-decoded twice.
+    /// </summary>
+    Task<ThumbnailResult> GetOrCreateThumbnailAndWarmupAsync(
+        string originalPath,
+        int maxPixelSize = 320,
+        int compatibleJpegQuality = 92,
+        CancellationToken ct = default)
+        => GetOrCreateThumbnailAsync(originalPath, maxPixelSize, ct);
+
+    /// <summary>
     /// Return a target-app-compatible image path for drag-and-drop or direct file consumption.
     /// Non-HEIC images return originalPath directly; HEIC images return a cached sRGB JPEG path.
     /// </summary>

@@ -64,6 +64,12 @@ public interface IWindowIntegrationService
 
     /// <summary>Detect whether the foreground app is running in fullscreen/presentation/D3D exclusive mode.</summary>
     bool IsFullscreenAppActive();
+
+    /// <summary>
+    /// Return true when the mouse cursor is currently over any primary/secondary taskbar or the Windows 11
+    /// system tray overflow flyout (NotifyIconOverflowWindow / TopLevelWindowForOverflowXamlIsland).
+    /// </summary>
+    bool IsCursorOverTaskbarOrTrayOverflow() => false;
 }
 
 public interface IDragDropService
