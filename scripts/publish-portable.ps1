@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.4.0",
+    [string]$Version = "0.5.0",
     [string]$Runtime = "win-x64",
     [switch]$FrameworkDependent,
     [switch]$All
@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-    throw "Invalid Version format: '$Version'. Expected semantic version like 0.3.0."
+    throw "Invalid Version format: '$Version'. Expected semantic version like 0.5.0."
 }
 if ($Runtime -notin @("win-x64")) {
     throw "Unsupported Runtime: '$Runtime'. This project targets x64; allowed value: win-x64."
@@ -21,6 +21,8 @@ $repoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $appProj = Join-Path $repoRoot "src\LocalSendShelf.App\LocalSendShelf.App.csproj"
 $outRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot "publish"))
 $outPrefix = $outRoot.TrimEnd('\', '/') + '\'
+$sumPath = Join-Path $outRoot "SHA256SUMS.txt"
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
 
@@ -28,6 +30,34 @@ Write-Host "Restoring LocalSend Shelf v$Version ($Runtime)..." -ForegroundColor 
 dotnet restore $appProj -r $Runtime --disable-parallel
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet restore failed with exit code $LASTEXITCODE"
+}
+
+function Write-VersionChecksums {
+    param(
+        [string]$NewSumLine,
+        [string]$ZipName
+    )
+
+    $versionPrefixPattern = "^[0-9a-f]{64}\s+LocalSendShelf-v$([regex]::Escape($Version))-"
+    $sameZipPattern = "\s+$([regex]::Escape($ZipName))$"
+
+    $currentVersionLines = @()
+    if (Test-Path -LiteralPath $sumPath) {
+        $rawLines = [System.IO.File]::ReadAllLines($sumPath, [System.Text.Encoding]::UTF8)
+        $currentVersionLines = @(
+            $rawLines |
+            ForEach-Object { $_.TrimStart([char]0xFEFF).Trim() } |
+            Where-Object {
+                $_ -and
+                ($_ -match $versionPrefixPattern) -and
+                ($_ -notmatch $sameZipPattern)
+            }
+        )
+    }
+
+    $currentVersionLines += $NewSumLine
+    $ordered = @($currentVersionLines | Sort-Object)
+    [System.IO.File]::WriteAllLines($sumPath, $ordered, $utf8NoBom)
 }
 
 function Publish-Package {
@@ -79,14 +109,7 @@ function Publish-Package {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
     $zipName = Split-Path -Leaf $zipPath
     $sumLine = "$hash  $zipName"
-    $sumPath = Join-Path $outRoot "SHA256SUMS.txt"
-
-    $existing = @()
-    if (Test-Path -LiteralPath $sumPath) {
-        $existing = @(Get-Content -LiteralPath $sumPath | Where-Object { $_ -and ($_ -notmatch "\s+$([regex]::Escape($zipName))$") })
-    }
-    $existing += $sumLine
-    Set-Content -LiteralPath $sumPath -Value $existing -Encoding UTF8
+    Write-VersionChecksums -NewSumLine $sumLine -ZipName $zipName
 
     $zipSizeMb = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
     Write-Host "Done! Package: $zipPath ($zipSizeMb MB)" -ForegroundColor Green
@@ -94,6 +117,8 @@ function Publish-Package {
 }
 
 if ($All) {
+    # Reset checksum manifest cleanly for a fresh full version build
+    if (Test-Path -LiteralPath $sumPath) { Remove-Item -LiteralPath $sumPath -Force }
     Publish-Package -IsLightweight $true
     Publish-Package -IsLightweight $false
 }

@@ -54,9 +54,29 @@ jobs:
           $ver = $env:TAG_NAME.TrimStart('v')
           ./scripts/publish-portable.ps1 -Version $ver -All
 
+      - name: Prepare Release Metadata
+        id: release_meta
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $isPrerelease = if ($env:TAG_NAME -match '-') { 'true' } else { 'false' }
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $notesPath = "docs/RELEASE-NOTES-$($env:TAG_NAME).md"
+          if (Test-Path -LiteralPath $notesPath) {
+            "body_path=$notesPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "generate_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "body_path=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "generate_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
       - name: Upload Release Assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          body_path: ${{ steps.release_meta.outputs.body_path }}
+          generate_release_notes: ${{ steps.release_meta.outputs.generate_notes == 'true' }}
           files: |
             publish/*.zip
             publish/SHA256SUMS.txt

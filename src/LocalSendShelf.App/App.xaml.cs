@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Threading;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Constants;
+using LocalSendShelf.Core.Localization;
 using LocalSendShelf.Image;
 using LocalSendShelf.System;
 using LocalSendShelf.UI;
@@ -15,12 +16,14 @@ public partial class App : Application
 {
     private const string SingleInstanceMutexName = "Local\\LocalSendShelf_SingleInstance_Mutex";
     private const string ActivateEventName = "Local\\LocalSendShelf_Activate_Event";
+    private const long MaxCrashLogBytes = 1024 * 1024;
 
     private Mutex? _singleInstanceMutex;
     private EventWaitHandle? _activateEvent;
     private ManualResetEventSlim? _shutdownEvent;
     private Thread? _activationListenerThread;
     private bool _ownsMutex;
+    private volatile bool _startupCompleted;
     private IShelfShellCoordinator? _coordinator;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -31,49 +34,70 @@ public partial class App : Application
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-        _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
-        _ownsMutex = createdNew;
-        if (!createdNew)
+        try
         {
-            SignalExistingInstance();
-            Shutdown();
-            return;
+            if (!AcquireSingleInstanceOrSignalExisting())
+            {
+                Shutdown();
+                return;
+            }
+
+            string settingsPath = AppConstants.GetDefaultSettingsFilePath();
+            bool isFirstLaunch = !File.Exists(settingsPath);
+
+            var imagePipeline = new ImagePipelineService();
+            var localSendDiscovery = new LocalSendDiscoveryService();
+            var fileWatcher = new FileWatcherService();
+            var trayService = new TrayService();
+            var windowIntegration = new WindowIntegrationService();
+            var dragDropService = new DragDropService();
+            var clipboardService = new ClipboardService();
+            var fileSafetyService = new FileSafetyService();
+            var settingsStore = new JsonSettingsStore();
+
+            var initialSettings = settingsStore.Load();
+            UiStrings.SetLanguage(initialSettings.UiLanguage);
+
+            _coordinator = new ShelfShellCoordinator(
+                imagePipeline,
+                localSendDiscovery,
+                fileWatcher,
+                trayService,
+                windowIntegration,
+                dragDropService,
+                clipboardService,
+                fileSafetyService,
+                settingsStore,
+                () => Dispatcher.Invoke(Shutdown));
+
+            StartActivationListener();
+            _coordinator.Start();
+            _startupCompleted = true;
+
+            if (isFirstLaunch)
+            {
+                // Persist default settings immediately so future launches do not repeatedly show first-run onboarding.
+                try
+                {
+                    settingsStore.Save(initialSettings);
+                }
+                catch (Exception ex)
+                {
+                    LogCrash("InitialSettingsSave", ex);
+                }
+
+                trayService.ShowSubtleBalloonIfNeeded(
+                    UiStrings.T("LocalSend Shelf 已启动", "LocalSend Shelf is running"),
+                    UiStrings.T(
+                        "已常驻右下角托盘；用手机 LocalSend 传图或单击托盘图标即可打开面板。",
+                        "Quietly docked in your system tray. Send files from LocalSend or click the tray icon anytime."));
+                _coordinator.ShowShelfNoActivate();
+            }
         }
-
-        bool isFirstLaunch = !File.Exists(AppConstants.GetDefaultSettingsFilePath());
-
-        var imagePipeline = new ImagePipelineService();
-        var localSendDiscovery = new LocalSendDiscoveryService();
-        var fileWatcher = new FileWatcherService();
-        var trayService = new TrayService();
-        var windowIntegration = new WindowIntegrationService();
-        var dragDropService = new DragDropService();
-        var clipboardService = new ClipboardService();
-        var fileSafetyService = new FileSafetyService();
-        var settingsStore = new JsonSettingsStore();
-
-        _coordinator = new ShelfShellCoordinator(
-            imagePipeline,
-            localSendDiscovery,
-            fileWatcher,
-            trayService,
-            windowIntegration,
-            dragDropService,
-            clipboardService,
-            fileSafetyService,
-            settingsStore,
-            () => Dispatcher.Invoke(Shutdown));
-
-        StartActivationListener();
-        _coordinator.Start();
-
-        if (isFirstLaunch)
+        catch (Exception ex)
         {
-            // Give first-time users immediate visual confirmation instead of hiding silently in the collapsed tray.
-            trayService.ShowSubtleBalloonIfNeeded(
-                "LocalSend Shelf 已启动",
-                "已常驻右下角托盘；用手机 LocalSend 传图或单击托盘图标即可打开面板。");
-            _coordinator.ShowShelfNoActivate();
+            LogCrash("Startup", ex);
+            Shutdown(1);
         }
     }
 
@@ -90,22 +114,75 @@ public partial class App : Application
             // Best-effort listener shutdown.
         }
 
+        // Dispose activation handle BEFORE coordinator disposal so any instance launched during the shutdown
+        // window sees OpenExisting fail and waits cleanly on the mutex instead of exiting alongside us.
+        try { _activateEvent?.Dispose(); } catch { }
+        _activateEvent = null;
+
         try
         {
             _coordinator?.Dispose();
         }
         finally
         {
-            _activateEvent?.Dispose();
             _shutdownEvent?.Dispose();
             if (_ownsMutex)
             {
                 try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+                _ownsMutex = false;
             }
             _singleInstanceMutex?.Dispose();
         }
 
         base.OnExit(e);
+    }
+
+    private bool AcquireSingleInstanceOrSignalExisting()
+    {
+        try
+        {
+            _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
+            if (createdNew)
+            {
+                _ownsMutex = true;
+                return true;
+            }
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            // Another instance running at a higher integrity level owns the mutex.
+            LogCrash("SingleInstanceAcl", ex);
+            SignalExistingInstance();
+            return false;
+        }
+
+        // Another instance currently owns the mutex: try waking it first.
+        if (SignalExistingInstance())
+            return false;
+
+        // Activation event was not available (existing instance may be shutting down).
+        // Wait briefly to inherit the mutex cleanly instead of letting both instances exit.
+        try
+        {
+            if (_singleInstanceMutex.WaitOne(TimeSpan.FromSeconds(3)))
+            {
+                _ownsMutex = true;
+                return true;
+            }
+        }
+        catch (AbandonedMutexException)
+        {
+            _ownsMutex = true;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogCrash("SingleInstanceWait", ex);
+        }
+
+        // Retry signaling once more in case the primary instance just finished creating its listener.
+        SignalExistingInstance();
+        return false;
     }
 
     private void StartActivationListener()
@@ -142,23 +219,28 @@ public partial class App : Application
         }
     }
 
-    private static void SignalExistingInstance()
+    private static bool SignalExistingInstance()
     {
         try
         {
             using var existing = EventWaitHandle.OpenExisting(ActivateEventName);
             existing.Set();
+            return true;
         }
         catch
         {
-            // Primary instance may still be starting up or shutting down.
+            return false;
         }
     }
 
-    private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
         LogCrash("UI", e.Exception);
         e.Handled = true;
+        if (!_startupCompleted)
+        {
+            Shutdown(1);
+        }
     }
 
     private static void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
@@ -180,6 +262,13 @@ public partial class App : Application
             string dir = AppConstants.GetDefaultAppDataDirectory();
             Directory.CreateDirectory(dir);
             string logPath = Path.Combine(dir, "crash.log");
+
+            if (File.Exists(logPath) && new FileInfo(logPath).Length >= MaxCrashLogBytes)
+            {
+                string rotated = Path.Combine(dir, "crash.log.old");
+                File.Move(logPath, rotated, overwrite: true);
+            }
+
             File.AppendAllText(logPath, $"[{DateTimeOffset.Now:O}] [{source}] {ex}{Environment.NewLine}");
         }
         catch
