@@ -515,6 +515,352 @@ public sealed class ImagePipelineServiceTests : IDisposable
         Assert.Empty(Directory.EnumerateFiles(Cache, "*.tmp", SearchOption.AllDirectories));
     }
 
+    [Fact]
+    public async Task HeicFallbackDecoder_SelectsPrimaryItemColr_IgnoringUnrelatedLeadingColr()
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+        byte[] unrelatedIcc = CreateSrgbTestIccProfile();
+        byte[] primaryAppleIcc = CreateAppleRgbIccProfile();
+        byte[] multiColrHeic = CreateCoralHeicWithTwoColrBoxes(unrelatedIcc, primaryAppleIcc);
+
+        using (var ms = new MemoryStream(multiColrHeic))
+        {
+            byte[]? extracted = HeicFallbackDecoder.TryExtractIccProfile(ms);
+            Assert.Equal(primaryAppleIcc, extracted);
+            Assert.NotEqual(unrelatedIcc, extracted);
+        }
+
+        string plainPath = Path.Combine(_sandbox.FullName, "plain-multi.heic");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), plainPath);
+        string multiPath = Path.Combine(_sandbox.FullName, "multi-colr.heic");
+        File.WriteAllBytes(multiPath, multiColrHeic);
+
+        byte[] plainPng = await fallbackService.RenderClipboardPngBytesAsync(plainPath);
+        byte[] multiPng = await fallbackService.RenderClipboardPngBytesAsync(multiPath);
+
+        var (pr, pg, pb) = SamplePixelRgb(plainPng, 64, 32);
+        var (mr, mg, mb) = SamplePixelRgb(multiPng, 64, 32);
+        Assert.True(mg > pg + 10 && mb > pb + 10,
+            $"Expected primary AppleRGB ICC (2nd colr) to brighten Coral mid-tones: plain=({pr},{pg},{pb}), multi=({mr},{mg},{mb})");
+    }
+
+    [Fact]
+    public void HeicFallbackDecoder_SupportsPitmVersion1_AndIpma15BitPropertyIndices()
+    {
+        byte[] unrelatedIcc = CreateSrgbTestIccProfile();
+        byte[] primaryAppleIcc = CreateAppleRgbIccProfile();
+        byte[] container = CreateMinimalHeicMetaWithPitmV1AndIpma15Bit(
+            primaryItemId: 0x0001_0002u,
+            otherItemId: 0x0001_0001u,
+            otherIcc: unrelatedIcc,
+            primaryIcc: primaryAppleIcc);
+
+        using var ms = new MemoryStream(container);
+        byte[]? extracted = HeicFallbackDecoder.TryExtractIccProfile(ms);
+        Assert.Equal(primaryAppleIcc, extracted);
+    }
+
+    [Fact]
+    public void HeicFallbackDecoder_FallsBackToFirstColr_WhenPitmAndIpmaAreAbsent()
+    {
+        byte[] appleIcc = CreateAppleRgbIccProfile();
+        byte[] colrBox = BuildColrIccBox("rICC", appleIcc);
+        byte[] ipcoBox = BuildBox("ipco", colrBox);
+        byte[] iprpBox = BuildBox("iprp", ipcoBox);
+        byte[] metaBox = BuildFullBox("meta", version: 0, flags: 0, iprpBox);
+
+        using var ms = new MemoryStream(metaBox);
+        byte[]? extracted = HeicFallbackDecoder.TryExtractIccProfile(ms);
+        Assert.Equal(appleIcc, extracted);
+    }
+
+    [Fact]
+    public void HeicFallbackDecoder_DoesNotUseOtherItemColr_WhenPrimaryHasNoColrAssociation()
+    {
+        byte[] unrelatedIcc = CreateAppleRgbIccProfile();
+        byte[] pitmBox = BuildFullBox("pitm", version: 0, flags: 0, [0x00, 0x01]);
+        byte[] colr1 = BuildColrIccBox("prof", unrelatedIcc);
+        byte[] ipcoBox = BuildBox("ipco", colr1);
+        // Item 2 owns colr1; primary item 1 has no colr association.
+        byte[] ipmaBox = BuildFullBox("ipma", version: 0, flags: 0,
+        [
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x02, 0x01, 0x01
+        ]);
+        byte[] iprpBox = BuildBox("iprp", [.. ipcoBox, .. ipmaBox]);
+        byte[] metaBox = BuildFullBox("meta", version: 0, flags: 0, [.. pitmBox, .. iprpBox]);
+
+        using var ms = new MemoryStream(metaBox);
+        var colorInfo = HeicFallbackDecoder.TryExtractColorInfo(ms);
+        Assert.Null(colorInfo.IccProfile);
+        Assert.Null(colorInfo.NclxColourPrimaries);
+        Assert.False(colorInfo.IsDisplayP3);
+    }
+
+    [Fact]
+    public async Task HeicFallbackDecoder_ConvertsNclxDisplayP3_ToSrgb()
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+        byte[] p3Heic = CreateCoralHeicWithNclxPrimaries(HeicFallbackDecoder.ColourPrimariesDisplayP3);
+
+        using (var ms = new MemoryStream(p3Heic))
+        {
+            var colorInfo = HeicFallbackDecoder.TryExtractColorInfo(ms);
+            Assert.Null(colorInfo.IccProfile);
+            Assert.Equal(HeicFallbackDecoder.ColourPrimariesDisplayP3, colorInfo.NclxColourPrimaries);
+            Assert.True(colorInfo.IsDisplayP3);
+        }
+
+        string plainPath = Path.Combine(_sandbox.FullName, "plain-nclx.heic");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), plainPath);
+        string p3Path = Path.Combine(_sandbox.FullName, "p3-nclx.heic");
+        File.WriteAllBytes(p3Path, p3Heic);
+
+        byte[] plainPng = await fallbackService.RenderClipboardPngBytesAsync(plainPath);
+        byte[] p3Png = await fallbackService.RenderClipboardPngBytesAsync(p3Path);
+        var (pr, pg, pb) = SamplePixelRgb(plainPng, 64, 32);
+        var (dr, dg, db) = SamplePixelRgb(p3Png, 64, 32);
+
+        // Display P3 Coral (~255,127,80) mapped to sRGB becomes deeper/more saturated (~255,117,64).
+        Assert.True(dr >= 245 && dg <= pg - 5 && db <= pb - 10,
+            $"Expected Display P3 nclx -> sRGB to saturate Coral: plain=({pr},{pg},{pb}), p3=({dr},{dg},{db})");
+
+        var thumb = await fallbackService.GetOrCreateThumbnailAsync(p3Path, 64);
+        byte[] thumbBytes = File.ReadAllBytes(thumb.ThumbnailPath);
+        var (tr, tg, tb) = SamplePixelRgb(thumbBytes, 32, 16);
+        Assert.True(tr >= 235 && tg <= pg - 4 && tb <= pb - 8,
+            $"Expected Display P3 thumbnail to convert to sRGB: plain=({pr},{pg},{pb}), thumb=({tr},{tg},{tb})");
+
+        // Verify exact Display P3 -> sRGB math for neutral gray (invariant) and saturated P3 red.
+        byte[] bgra = [128, 128, 128, 255, 50, 50, 200, 255];
+        HeicFallbackDecoder.ApplyDisplayP3ToSrgbBgra32(bgra, 2, CancellationToken.None);
+        Assert.Equal((128, 128, 128, 255), (bgra[2], bgra[1], bgra[0], bgra[3]));
+        Assert.InRange(Math.Abs(bgra[6] - 218), 0, 1); // R
+        Assert.InRange(Math.Abs(bgra[5] - 24), 0, 1);  // G
+        Assert.InRange(Math.Abs(bgra[4] - 40), 0, 1);  // B
+    }
+
+    [Fact]
+    public async Task HeicFallbackDecoder_LimitsConcurrentFallbackDecodesToTwo_AndHonorsCancellation()
+    {
+        Assert.Equal(2, HeicFallbackDecoder.MaxConcurrentFallbackDecodes);
+        byte[] coralBytes = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "coral.heic"));
+
+        await HeicFallbackDecoder.FallbackDecodeSlots.WaitAsync();
+        await HeicFallbackDecoder.FallbackDecodeSlots.WaitAsync();
+        int heldSlots = 2;
+        try
+        {
+            using var blockedStream = new MemoryStream(coralBytes);
+            var waitingDecode = HeicFallbackDecoder.DecodeAsync(
+                blockedStream, 64, PixelFormats.Bgr24, CancellationToken.None);
+
+            // While both fallback slots are occupied, a 3rd decode must wait instead of running concurrently.
+            await Task.Delay(50);
+            Assert.False(waitingDecode.IsCompleted);
+
+            // A waiting decode must honor cancellation promptly.
+            using var cancelledStream = new MemoryStream(coralBytes);
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(30));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                HeicFallbackDecoder.DecodeAsync(cancelledStream, 64, PixelFormats.Bgr24, cts.Token));
+
+            // Releasing one slot allows the waiting decode to complete and return its slot cleanly.
+            HeicFallbackDecoder.FallbackDecodeSlots.Release();
+            heldSlots--;
+            var (bitmap, w, h) = await waitingDecode;
+            Assert.Equal((128, 64), (w, h));
+            Assert.Equal((64, 32), (bitmap.PixelWidth, bitmap.PixelHeight));
+        }
+        finally
+        {
+            if (heldSlots > 0)
+                HeicFallbackDecoder.FallbackDecodeSlots.Release(heldSlots);
+        }
+
+        Assert.Equal(2, HeicFallbackDecoder.FallbackDecodeSlots.CurrentCount);
+    }
+
+    [Fact]
+    public async Task GetOrCreateThumbnailAndWarmup_FallbackHeic_PopulatesCompatibleCacheInSingleDecode()
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+        string heicPath = Path.Combine(_sandbox.FullName, "warmup-photo.heic");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), heicPath);
+
+        var thumb = await fallbackService.GetOrCreateThumbnailAndWarmupAsync(heicPath, 64, 92);
+        Assert.True(thumb.UsedFallbackDecoder);
+        Assert.Equal((128, 64), (thumb.OriginalWidth, thumb.OriginalHeight));
+        Assert.True(File.Exists(thumb.ThumbnailPath));
+
+        var (thumbFmt, thumbW, thumbH, thumbSrgb) = InspectEncodedImage(File.ReadAllBytes(thumb.ThumbnailPath));
+        Assert.Equal("jpeg", thumbFmt);
+        Assert.Equal((64, 32), (thumbW, thumbH));
+        Assert.True(thumbSrgb);
+
+        string[] convertedFiles = Directory.GetFiles(Path.Combine(Cache, "converted"), "*.jpg");
+        Assert.Single(convertedFiles);
+
+        // Lock the original HEIC exclusively: EnsureCompatibleFileAsync must hit the warmed-up disk cache
+        // without opening or decoding the source HEIC file again.
+        using var lockedSource = File.Open(heicPath, FileMode.Open, FileAccess.Read, FileShare.None);
+        string compatiblePath = await fallbackService.EnsureCompatibleFileAsync(heicPath, 92);
+        Assert.Equal(convertedFiles[0], compatiblePath);
+
+        var (compFmt, compW, compH, compSrgb) = InspectEncodedImage(File.ReadAllBytes(compatiblePath));
+        Assert.Equal("jpeg", compFmt);
+        Assert.Equal((128, 64), (compW, compH));
+        Assert.True(compSrgb);
+    }
+
+    [Fact]
+    public async Task GetOrCreateThumbnailAndWarmup_NonHeic_DelegatesToThumbnailWithoutConvertedFile()
+    {
+        string jpegPath = CreateJpeg("non-heic-warmup.jpg", 320, 240);
+        var thumb = await _service.GetOrCreateThumbnailAndWarmupAsync(jpegPath, 160, 92);
+
+        Assert.Equal((320, 240), (thumb.OriginalWidth, thumb.OriginalHeight));
+        Assert.True(File.Exists(thumb.ThumbnailPath));
+        Assert.Empty(Directory.GetFiles(Path.Combine(Cache, "converted")));
+    }
+
+    [Fact]
+    public async Task GetOrCreateThumbnailAndWarmup_WarmupWriteFailure_DoesNotBlockThumbnailReturn()
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+        string heicPath = Path.Combine(_sandbox.FullName, "warmup-locked-target.heic");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), heicPath);
+
+        // First compute the exact compatible path by converting once, then replace it with a locked 0-byte file
+        // so CacheFiles.TryTouch misses and warmup's atomic replace fails with IOException.
+        string expectedCompatible = await fallbackService.EnsureCompatibleFileAsync(heicPath, 92);
+        File.WriteAllBytes(expectedCompatible, []);
+
+        using var lockTarget = File.Open(expectedCompatible, FileMode.Open, FileAccess.Read, FileShare.None);
+        var thumb = await fallbackService.GetOrCreateThumbnailAndWarmupAsync(heicPath, 64, 92);
+
+        Assert.True(thumb.UsedFallbackDecoder);
+        Assert.Equal((128, 64), (thumb.OriginalWidth, thumb.OriginalHeight));
+        var (fmt, w, h, hasSrgb) = InspectEncodedImage(File.ReadAllBytes(thumb.ThumbnailPath));
+        Assert.Equal("jpeg", fmt);
+        Assert.Equal((64, 32), (w, h));
+        Assert.True(hasSrgb);
+    }
+
+    [Fact]
+    public async Task SharedRequest_CancellingAllWaiters_DoesNotDisposeCtsEarlyOrRaceWithNextRequest()
+    {
+        string key = $"shared-request-race-{Guid.NewGuid():N}";
+        int runCount = 0;
+        int activeWorkers = 0;
+        int maxConcurrentWorkers = 0;
+        int objectDisposedErrors = 0;
+
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFirstCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Func<CancellationToken, Task<string>> work = async token =>
+        {
+            int current = Interlocked.Increment(ref activeWorkers);
+            int prevMax;
+            do
+            {
+                prevMax = Volatile.Read(ref maxConcurrentWorkers);
+            } while (current > prevMax && Interlocked.CompareExchange(ref maxConcurrentWorkers, current, prevMax) != prevMax);
+
+            int invocation = Interlocked.Increment(ref runCount);
+            try
+            {
+                if (invocation == 1)
+                {
+                    try
+                    {
+                        using var reg = token.Register(() => { });
+                        firstStarted.TrySetResult();
+                        await allowFirstCleanup.Task.ConfigureAwait(false);
+                        // Access token again AFTER waiters cancelled to verify CTS was NOT prematurely disposed.
+                        bool cancelled = token.IsCancellationRequested;
+                        if (cancelled)
+                            token.ThrowIfCancellationRequested();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        Interlocked.Increment(ref objectDisposedErrors);
+                        throw;
+                    }
+                }
+
+                await Task.Delay(20, token).ConfigureAwait(false);
+                return $"ok-{invocation}";
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeWorkers);
+            }
+        };
+
+        using var waiter1Cts = new CancellationTokenSource();
+        using var waiter2Cts = new CancellationTokenSource();
+        var waiter1 = SharedRequest<string>.RunAsync(key, work, waiter1Cts.Token);
+        var waiter2 = SharedRequest<string>.RunAsync(key, work, waiter2Cts.Token);
+
+        await firstStarted.Task;
+
+        // Cancel all waiters while the first background worker is still active.
+        waiter1Cts.Cancel();
+        waiter2Cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter1);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter2);
+
+        // Immediately issue a new request for the same key while the first worker is still winding down.
+        var nextRequest = SharedRequest<string>.RunAsync(key, work, CancellationToken.None);
+        await Task.Delay(30);
+        Assert.Equal(1, Volatile.Read(ref runCount)); // Must serialize behind the retiring worker.
+
+        allowFirstCleanup.TrySetResult();
+        string result = await nextRequest;
+
+        Assert.Equal("ok-2", result);
+        Assert.Equal(0, Volatile.Read(ref objectDisposedErrors));
+        Assert.Equal(1, Volatile.Read(ref maxConcurrentWorkers));
+        Assert.Equal(2, Volatile.Read(ref runCount));
+    }
+
+    [Fact]
+    public async Task CompatibleFile_TruncatesLongUnicodeAndEmojiStemTo80Chars_WithoutSplittingSurrogates()
+    {
+        var fallbackService = new ImagePipelineService(Cache, forceHeicFallbackDecoder: true);
+
+        // 79 BMP chars + 1 emoji surrogate pair (indices 79 & 80) + trailing Chinese text (total > 120 UTF-16 chars).
+        string longStem = new string('旅', 79) + "🌅" + new string('拍', 45);
+        Assert.True(longStem.Length > 120);
+        Assert.Equal(79, ImagePipelineService.TruncateStem(longStem, 80).Length);
+        Assert.Equal(80, ImagePipelineService.TruncateStem(new string('A', 180), 80).Length);
+
+        string heicPath = Path.Combine(_sandbox.FullName, longStem + ".heic");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "coral.heic"), heicPath);
+
+        string compatiblePath = await fallbackService.EnsureCompatibleFileAsync(heicPath, 92);
+        Assert.True(File.Exists(compatiblePath));
+
+        string fileName = Path.GetFileNameWithoutExtension(compatiblePath);
+        int lastUnderscore = fileName.LastIndexOf('_');
+        Assert.True(lastUnderscore > 0);
+        string truncatedStem = fileName[..lastUnderscore];
+        string hashPart = fileName[(lastUnderscore + 1)..];
+
+        Assert.Equal(32, hashPart.Length);
+        Assert.Equal(79, truncatedStem.Length);
+        Assert.Equal(new string('旅', 79), truncatedStem);
+        Assert.DoesNotContain(truncatedStem, char.IsSurrogate);
+        Assert.True(Path.GetFileName(compatiblePath).Length <= 80 + 1 + 32 + 4);
+
+        var (fmt, w, h, hasSrgb) = InspectEncodedImage(File.ReadAllBytes(compatiblePath));
+        Assert.Equal("jpeg", fmt);
+        Assert.Equal((128, 64), (w, h));
+        Assert.True(hasSrgb);
+    }
+
     private string CreateEntry(string directory, string name)
     {
         var folder = Directory.CreateDirectory(Path.Combine(Cache, directory));
@@ -921,6 +1267,122 @@ public sealed class ImagePipelineServiceTests : IDisposable
         PatchIlocDataOffset(list, coral, ilocIdx, mdatData, delta);
         return list.ToArray();
     }
+
+    private static byte[] CreateCoralHeicWithTwoColrBoxes(byte[] firstUnrelatedIcc, byte[] secondPrimaryIcc)
+    {
+        byte[] coral = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "coral.heic"));
+        int metaIdx = coral.AsSpan().IndexOf("meta"u8) - 4;
+        int ilocIdx = coral.AsSpan().IndexOf("iloc"u8) - 4;
+        int iprpIdx = coral.AsSpan().IndexOf("iprp"u8) - 4;
+        int ipcoIdx = coral.AsSpan().IndexOf("ipco"u8) - 4;
+        int colrIdx = coral.AsSpan().IndexOf("colr"u8) - 4;
+        int ipmaIdx = coral.AsSpan().IndexOf("ipma"u8) - 4;
+        int mdatIdx = coral.AsSpan().IndexOf("mdat"u8) - 4;
+        int mdatData = mdatIdx + 8;
+
+        int oldColrSize = (int)BinaryPrimitives.ReadUInt32BigEndian(coral.AsSpan(colrIdx, 4));
+        int oldIpmaSize = (int)BinaryPrimitives.ReadUInt32BigEndian(coral.AsSpan(ipmaIdx, 4));
+
+        byte[] colr1 = BuildColrIccBox("prof", firstUnrelatedIcc);
+        byte[] colr2 = BuildColrIccBox("prof", secondPrimaryIcc);
+
+        // Rebuild ipma: item 2 (non-primary) -> prop 2 (colr1); item 1 (primary) -> prop 1 (hvcC), 3 (colr2), 4 (ispe), 5 (pixi).
+        byte[] ipmaPayload =
+        [
+            0x00, 0x00, 0x00, 0x02,       // entry_count = 2
+            0x00, 0x02, 0x01, 0x02,       // item_ID = 2, count = 1, prop 2 (unrelated colr1)
+            0x00, 0x01, 0x04, 0x81, 0x03, 0x04, 0x05 // item_ID = 1, count = 4, props 1(essential), 3(primary colr2), 4, 5
+        ];
+        byte[] newIpma = BuildFullBox("ipma", version: 0, flags: 0, ipmaPayload);
+
+        int ipcoDelta = (colr1.Length + colr2.Length) - oldColrSize;
+        int ipmaDelta = newIpma.Length - oldIpmaSize;
+        int totalDelta = ipcoDelta + ipmaDelta;
+
+        var list = new List<byte>(coral.Length + totalDelta);
+        list.AddRange(coral.AsSpan(0, colrIdx));
+        list.AddRange(colr1);
+        list.AddRange(colr2);
+        list.AddRange(coral.AsSpan(colrIdx + oldColrSize, ipmaIdx - (colrIdx + oldColrSize)));
+        list.AddRange(newIpma);
+        list.AddRange(coral.AsSpan(ipmaIdx + oldIpmaSize));
+
+        AddBe32(list, metaIdx, totalDelta);
+        AddBe32(list, iprpIdx, totalDelta);
+        AddBe32(list, ipcoIdx, ipcoDelta);
+        PatchIlocDataOffset(list, coral, ilocIdx, mdatData, totalDelta);
+        return list.ToArray();
+    }
+
+    private static byte[] CreateCoralHeicWithNclxPrimaries(ushort colourPrimaries)
+    {
+        byte[] heic = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "coral.heic"));
+        int colrIdx = heic.AsSpan().IndexOf("colr"u8) - 4;
+        Assert.True(colrIdx >= 0);
+        Assert.Equal("nclx", Encoding.ASCII.GetString(heic, colrIdx + 8, 4));
+        BinaryPrimitives.WriteUInt16BigEndian(heic.AsSpan(colrIdx + 12, 2), colourPrimaries);
+        return heic;
+    }
+
+    private static byte[] CreateMinimalHeicMetaWithPitmV1AndIpma15Bit(
+        uint primaryItemId,
+        uint otherItemId,
+        byte[] otherIcc,
+        byte[] primaryIcc)
+    {
+        byte[] pitmPayload = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(pitmPayload, primaryItemId);
+        byte[] pitmBox = BuildFullBox("pitm", version: 1, flags: 0, pitmPayload);
+
+        byte[] colr1 = BuildColrIccBox("prof", otherIcc);
+        byte[] colr2 = BuildColrIccBox("rICC", primaryIcc);
+        byte[] ipcoBox = BuildBox("ipco", [.. colr1, .. colr2]);
+
+        // ipma version 1 (32-bit item_ID) + flags = 1 (15-bit property_index).
+        byte[] ipmaPayload = new byte[4 + (4 + 1 + 2) + (4 + 1 + 2)];
+        BinaryPrimitives.WriteUInt32BigEndian(ipmaPayload.AsSpan(0, 4), 2); // entry_count = 2
+        BinaryPrimitives.WriteUInt32BigEndian(ipmaPayload.AsSpan(4, 4), otherItemId);
+        ipmaPayload[8] = 1;
+        BinaryPrimitives.WriteUInt16BigEndian(ipmaPayload.AsSpan(9, 2), 0x8001); // essential + index 1
+        BinaryPrimitives.WriteUInt32BigEndian(ipmaPayload.AsSpan(11, 4), primaryItemId);
+        ipmaPayload[15] = 1;
+        BinaryPrimitives.WriteUInt16BigEndian(ipmaPayload.AsSpan(16, 2), 0x0002); // non-essential + index 2
+        byte[] ipmaBox = BuildFullBox("ipma", version: 1, flags: 1, ipmaPayload);
+
+        byte[] iprpBox = BuildBox("iprp", [.. ipcoBox, .. ipmaBox]);
+        return BuildFullBox("meta", version: 0, flags: 0, [.. pitmBox, .. iprpBox]);
+    }
+
+    private static byte[] BuildColrIccBox(string colourType, byte[] iccBytes)
+    {
+        byte[] payload = new byte[4 + iccBytes.Length];
+        Encoding.ASCII.GetBytes(colourType).CopyTo(payload, 0);
+        iccBytes.CopyTo(payload.AsSpan(4));
+        return BuildBox("colr", payload);
+    }
+
+    private static byte[] BuildBox(string fourCc, byte[] payload)
+    {
+        byte[] box = new byte[8 + payload.Length];
+        BinaryPrimitives.WriteUInt32BigEndian(box.AsSpan(0, 4), (uint)box.Length);
+        Encoding.ASCII.GetBytes(fourCc).CopyTo(box, 4);
+        payload.CopyTo(box.AsSpan(8));
+        return box;
+    }
+
+    private static byte[] BuildFullBox(string fourCc, byte version, uint flags, byte[] payload)
+    {
+        byte[] fullPayload = new byte[4 + payload.Length];
+        fullPayload[0] = version;
+        fullPayload[1] = (byte)((flags >> 16) & 0xFF);
+        fullPayload[2] = (byte)((flags >> 8) & 0xFF);
+        fullPayload[3] = (byte)(flags & 0xFF);
+        payload.CopyTo(fullPayload.AsSpan(4));
+        return BuildBox(fourCc, fullPayload);
+    }
+
+    private static byte[] CreateSrgbTestIccProfile()
+        => ReadColorContextBytes(new ColorContext(PixelFormats.Bgra32));
 
     private static void AddBe32(List<byte> buf, int idx, int delta)
     {
