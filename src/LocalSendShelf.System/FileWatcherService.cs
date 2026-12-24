@@ -14,10 +14,14 @@ public sealed class FileWatcherService : IFileWatcherService
     private FileSystemWatcher? _watcher;
     private CancellationTokenSource? _lifetime;
     private long _generation;
+    private volatile bool _includeNonImageFiles;
     private bool _disposed;
 
     public event EventHandler<FileArrivedEventArgs>? ImageArrived;
     public string? CurrentDirectory { get { lock (_gate) return _watcher?.Path; } }
+
+    public void SetIncludeNonImageFiles(bool include)
+        => _includeNonImageFiles = include;
 
     public void Start(string directoryPath)
     {
@@ -45,8 +49,9 @@ public sealed class FileWatcherService : IFileWatcherService
             NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime | NotifyFilters.Size | NotifyFilters.LastWrite
         };
         watcher.Created += OnCandidate;
-        watcher.Renamed += OnCandidate;
+        watcher.Renamed += OnRenamed;
         watcher.Changed += OnCandidate;
+        watcher.Deleted += OnDeleted;
         watcher.Error += (_, e) => OnWatcherError(normalizedPath, gen, e.GetException());
         _watcher = watcher;
         try
@@ -111,9 +116,30 @@ public sealed class FileWatcherService : IFileWatcherService
         }
     }
 
+    private void OnDeleted(object sender, FileSystemEventArgs e)
+    {
+        lock (_gate)
+        {
+            if (sender != _watcher)
+                return;
+            _delivered.Remove(e.FullPath);
+        }
+    }
+
+    private void OnRenamed(object sender, RenamedEventArgs e)
+    {
+        lock (_gate)
+        {
+            if (sender == _watcher)
+                _delivered.Remove(e.OldFullPath);
+        }
+
+        OnCandidate(sender, e);
+    }
+
     private void OnCandidate(object sender, FileSystemEventArgs e)
     {
-        if (e.Name is null or ['.' or '~', ..] || !AppConstants.IsSupportedImageFile(e.FullPath))
+        if (e.Name is null or ['.' or '~', ..] || !AppConstants.IsSupportedShelfFile(e.FullPath, _includeNonImageFiles))
             return;
 
         if (IsInsideCacheDirectory(e.FullPath))

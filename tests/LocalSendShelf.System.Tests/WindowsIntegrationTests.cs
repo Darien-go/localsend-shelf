@@ -261,6 +261,102 @@ public sealed class WindowsIntegrationTests
     });
 
     [Fact]
+    public async Task Clipboard_CopyImageFromFileAsync_DecodesSinglePassAndWritesClipboard()
+    {
+        using var dir = new TempDirectory();
+        var service = new ClipboardService();
+        await Assert.ThrowsAsync<FileNotFoundException>(() => service.CopyImageFromFileAsync(dir.FilePath("missing.png")));
+
+        var bitmap = BitmapSource.Create(4, 3, 96, 96, PixelFormats.Bgra32, null, new byte[4 * 3 * 4], 16);
+        string pngPath = dir.FilePath("sample.png");
+        using (var fs = File.Create(pngPath))
+        {
+            var pngEncoder = new PngBitmapEncoder();
+            pngEncoder.Frames.Add(BitmapFrame.Create(bitmap));
+            pngEncoder.Save(fs);
+        }
+        byte[] originalPngBytes = File.ReadAllBytes(pngPath);
+
+        var (pngImage, reusedPngBytes) = ClipboardService.LoadImageSinglePass(pngPath);
+        Assert.True(pngImage.IsFrozen);
+        Assert.Equal(4, pngImage.PixelWidth);
+        Assert.Equal(3, pngImage.PixelHeight);
+        Assert.Equal(originalPngBytes, reusedPngBytes);
+
+        string jpgPath = dir.FilePath("sample.jpg");
+        using (var fs = File.Create(jpgPath))
+        {
+            var jpgEncoder = new JpegBitmapEncoder();
+            jpgEncoder.Frames.Add(BitmapFrame.Create(bitmap));
+            jpgEncoder.Save(fs);
+        }
+
+        var (jpgImage, encodedPngBytes) = ClipboardService.LoadImageSinglePass(jpgPath);
+        Assert.True(jpgImage.IsFrozen);
+        Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, encodedPngBytes[..8]);
+
+        await service.CopyImageFromFileAsync(pngPath);
+        await RunStaAsync(() =>
+        {
+            Assert.True(Wpf.Clipboard.ContainsImage());
+            Assert.True(Wpf.Clipboard.ContainsData("PNG"));
+            var pastedPng = Assert.IsType<MemoryStream>(Wpf.Clipboard.GetData("PNG"));
+            Assert.Equal(originalPngBytes, pastedPng.ToArray());
+            Assert.False(Wpf.Clipboard.ContainsFileDropList());
+        });
+    }
+
+    [Fact]
+    public async Task Clipboard_CopyFilesAsync_FiltersExistingFilesAndSerializesConcurrentWrites()
+    {
+        using var dir = new TempDirectory();
+        string fileA = dir.CreateFile("a.pdf");
+        string fileB = dir.CreateFile("b.mp4");
+
+        var filtered = ClipboardService.BuildFileDropList([fileA, fileA.ToUpperInvariant(), dir.Root, dir.FilePath("missing.txt"), "   ", fileB]);
+        Assert.Equal(2, filtered.Count);
+        Assert.Equal(fileA, filtered[0]);
+        Assert.Equal(fileB, filtered[1]);
+
+        var dropData = ClipboardService.CreateFileDropDataObject(filtered);
+        Assert.True(dropData.ContainsFileDropList());
+
+        var service = new ClipboardService();
+        // Empty or missing-only input should be a safe no-op.
+        await service.CopyFilesAsync([]);
+        await service.CopyFilesAsync([dir.FilePath("nope.pdf"), dir.Root]);
+
+        await service.CopyFilesAsync([fileA, fileB, dir.FilePath("nope.pdf")]);
+        await RunStaAsync(() =>
+        {
+            Assert.True(Wpf.Clipboard.ContainsFileDropList());
+            var list = Wpf.Clipboard.GetFileDropList();
+            Assert.Equal(2, list.Count);
+            Assert.Equal(fileA, list[0]);
+            Assert.Equal(fileB, list[1]);
+        });
+
+        // Verify class-level semaphore serializes concurrent STA writes (max concurrency == 1).
+        int active = 0;
+        int maxConcurrent = 0;
+        Task[] tasks = Enumerable.Range(0, 5).Select(_ => ClipboardService.ExecuteClipboardWriteAsync(() =>
+        {
+            int current = Interlocked.Increment(ref active);
+            int observed;
+            do
+            {
+                observed = maxConcurrent;
+                if (current <= observed) break;
+            } while (Interlocked.CompareExchange(ref maxConcurrent, current, observed) != observed);
+            Thread.Sleep(25);
+            Interlocked.Decrement(ref active);
+        }, CancellationToken.None)).ToArray();
+
+        await Task.WhenAll(tasks);
+        Assert.Equal(1, maxConcurrent);
+    }
+
+    [Fact]
     public void Drag_RejectsMissingFilesAndDirectories()
     {
         using var dir = new TempDirectory();

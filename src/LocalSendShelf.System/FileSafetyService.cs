@@ -1,37 +1,228 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Windows.Interop;
+using System.Windows.Media.Imaging;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Constants;
 using LocalSendShelf.Core.Models;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+using Wpf = System.Windows;
 
 namespace LocalSendShelf.System;
 
 public sealed class FileSafetyService : IFileSafetyService
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string BitBucketVolumeKeyPrefix = @"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\";
     private const uint CoinitApartmentThreaded = 0x2;
     private const uint CoinitDisableOle1Dde = 0x4;
     private const int SFalse = 1;
     private const int RpcEChangedMode = unchecked((int)0x80010106);
     private const int EFail = unchecked((int)0x80004005);
 
-    // IFileOperation flags: strictly recycle on delete, never silently permanently delete.
+    // IFileOperation flags: strictly recycle on delete, never show nuke-warning UI, never permanently delete.
     private const uint FofSilent = 0x00000004;
     private const uint FofNoConfirmation = 0x00000010;
     private const uint FofAllowUndo = 0x00000040;
     private const uint FofNoErrorUi = 0x00000400;
-    private const uint FofWantNukeWarning = 0x00004000;
     private const uint FofxEarlyFailure = 0x00100000;
     private const uint FofxRecycleOnDelete = 0x00080000;
 
+    internal const uint RecycleOperationFlags =
+        FofAllowUndo | FofSilent | FofNoConfirmation | FofNoErrorUi | FofxEarlyFailure | FofxRecycleOnDelete;
+
     private static readonly Guid ClsidFileOperation = new("3ad05575-8857-4850-9277-11b85bdb8e09");
     private static readonly Guid IidIShellItem = new("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+    private static readonly Guid IidIShellItemImageFactory = new("bcc18b79-ba16-442f-80c4-8a59c30c463b");
 
     public string? CaptureFileIdentity(string filePath)
         => NormalizePath(filePath) is { } path ? ReadSnapshot(path)?.Identity : null;
+
+    public Task<string?> TryExtractShellPreviewAsync(
+        string filePath,
+        string cacheRootDirectory,
+        int maxPixelSize = 256,
+        CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested ||
+            string.IsNullOrWhiteSpace(filePath) ||
+            string.IsNullOrWhiteSpace(cacheRootDirectory))
+            return Task.FromResult<string?>(null);
+
+        string? fullPath = NormalizePath(filePath);
+        if (fullPath == null)
+            return Task.FromResult<string?>(null);
+
+        int clampedSize = Math.Clamp(maxPixelSize, 32, 1024);
+        string cachePath;
+        try
+        {
+            if (!File.Exists(fullPath))
+                return Task.FromResult<string?>(null);
+
+            var info = new FileInfo(fullPath);
+            cachePath = BuildShellPreviewCachePath(
+                fullPath, info.Length, info.LastWriteTimeUtc.Ticks, cacheRootDirectory, clampedSize);
+
+            if (File.Exists(cachePath) && new FileInfo(cachePath).Length > 0)
+                return Task.FromResult<string?>(cachePath);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("准备 Shell 缩略图缓存失败：{0}", ex.Message);
+            return Task.FromResult<string?>(null);
+        }
+
+        var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            int hrCo = CoInitializeEx(0, CoinitApartmentThreaded | CoinitDisableOle1Dde);
+            bool uninitialize = hrCo == 0 || hrCo == SFalse;
+            try
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    tcs.TrySetResult(null);
+                    return;
+                }
+
+                string? result = ExtractShellPreviewOnCurrentSta(fullPath, cachePath, clampedSize, ct);
+                tcs.TrySetResult(result);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("提取 Shell 缩略图失败：{0}", ex.Message);
+                tcs.TrySetResult(null);
+            }
+            finally
+            {
+                if (uninitialize)
+                    CoUninitialize();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "LocalSendShelf ShellPreview STA"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return tcs.Task;
+    }
+
+    internal static string BuildShellPreviewCachePath(
+        string fullPath,
+        long fileSizeBytes,
+        long lastWriteUtcTicks,
+        string cacheRootDirectory,
+        int maxPixelSize)
+    {
+        int clampedSize = Math.Clamp(maxPixelSize, 32, 1024);
+        string key = $"v1|{fullPath.ToUpperInvariant()}|{fileSizeBytes}|{lastWriteUtcTicks}|{clampedSize}";
+        byte[] hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(key));
+        string hash = Convert.ToHexString(hashBytes, 0, 16).ToLowerInvariant();
+        return Path.Combine(cacheRootDirectory, "shell-icons", $"{hash}.png");
+    }
+
+    private static string? ExtractShellPreviewOnCurrentSta(
+        string fullPath,
+        string cachePath,
+        int pixelSize,
+        CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
+            return null;
+
+        if (File.Exists(cachePath) && new FileInfo(cachePath).Length > 0)
+            return cachePath;
+
+        IShellItemImageFactory? factory = null;
+        nint hBitmap = 0;
+        try
+        {
+            Guid iid = IidIShellItemImageFactory;
+            int hr = SHCreateItemFromParsingName(fullPath, 0, ref iid, out factory);
+            if (hr != 0 || factory == null || ct.IsCancellationRequested)
+                return null;
+
+            var nativeSize = new NativeSize { Width = pixelSize, Height = pixelSize };
+            hr = factory.GetImage(nativeSize, Siigbf.ResizeToFit | Siigbf.ThumbnailOnly, out hBitmap);
+            if (hr != 0 || hBitmap == 0)
+            {
+                if (hBitmap != 0)
+                {
+                    DeleteObject(hBitmap);
+                    hBitmap = 0;
+                }
+
+                if (ct.IsCancellationRequested)
+                    return null;
+
+                hr = factory.GetImage(nativeSize, Siigbf.ResizeToFit | Siigbf.IconOnly, out hBitmap);
+                if (hr != 0 || hBitmap == 0)
+                    return null;
+            }
+
+            if (ct.IsCancellationRequested)
+                return null;
+
+            BitmapSource bitmap = Imaging.CreateBitmapSourceFromHBitmap(
+                hBitmap,
+                nint.Zero,
+                Wpf.Int32Rect.Empty,
+                BitmapSizeOptions.FromEmptyOptions());
+            bitmap.Freeze();
+
+            byte[] pngBytes;
+            using (var memoryStream = new MemoryStream())
+            {
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bitmap));
+                encoder.Save(memoryStream);
+                pngBytes = memoryStream.ToArray();
+            }
+
+            if (pngBytes.Length == 0 || ct.IsCancellationRequested)
+                return null;
+
+            string? cacheDir = Path.GetDirectoryName(cachePath);
+            if (string.IsNullOrEmpty(cacheDir))
+                return null;
+
+            Directory.CreateDirectory(cacheDir);
+            string tempPath = $"{cachePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllBytes(tempPath, pngBytes);
+                File.Move(tempPath, cachePath, overwrite: true);
+                return cachePath;
+            }
+            catch (IOException) when (File.Exists(cachePath) && new FileInfo(cachePath).Length > 0)
+            {
+                return cachePath;
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                        File.Delete(tempPath);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        finally
+        {
+            if (hBitmap != 0)
+                DeleteObject(hBitmap);
+            if (factory != null)
+                Marshal.FinalReleaseComObject(factory);
+        }
+    }
 
     public Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default)
         => RecycleAsync(filePath, null, ct);
@@ -79,6 +270,9 @@ public sealed class FileSafetyService : IFileSafetyService
             new DriveInfo(root).DriveType != DriveType.Fixed)
             return false;
 
+        if (IsVolumeNukeOnDeleteEnabled(root))
+            return false;
+
         var sink = RecycleProgressSink.Prepare(path, request, ct);
         if (sink == null)
             return false;
@@ -96,9 +290,7 @@ public sealed class FileSafetyService : IFileSafetyService
             fileOpObj = Activator.CreateInstance(comType);
             if (fileOpObj is not IFileOperation fileOp) return false;
 
-            uint flags = FofAllowUndo | FofSilent | FofNoConfirmation | FofNoErrorUi
-                       | FofWantNukeWarning | FofxEarlyFailure | FofxRecycleOnDelete;
-            if (fileOp.SetOperationFlags(flags) != 0)
+            if (fileOp.SetOperationFlags(RecycleOperationFlags) != 0)
                 return false;
 
             Guid iid = IidIShellItem;
@@ -127,6 +319,71 @@ public sealed class FileSafetyService : IFileSafetyService
         }
     }
 
+    internal static string? TryExtractVolumeGuid(string? volumeName)
+    {
+        if (string.IsNullOrWhiteSpace(volumeName))
+            return null;
+
+        int openBrace = volumeName.IndexOf('{');
+        int closeBrace = openBrace >= 0 ? volumeName.IndexOf('}', openBrace + 1) : -1;
+        if (openBrace < 0 || closeBrace <= openBrace + 1)
+            return null;
+
+        string candidate = volumeName.Substring(openBrace, closeBrace - openBrace + 1);
+        return Guid.TryParse(candidate, out _) ? candidate : null;
+    }
+
+    internal static string? TryGetVolumeGuid(string volumeRoot)
+    {
+        if (string.IsNullOrWhiteSpace(volumeRoot))
+            return null;
+
+        string mountPoint = volumeRoot.EndsWith('\\') ? volumeRoot : volumeRoot + "\\";
+        var buffer = new char[128];
+        if (!GetVolumeNameForVolumeMountPointW(mountPoint, buffer, (uint)buffer.Length))
+            return null;
+
+        int nullIndex = Array.IndexOf(buffer, '\0');
+        string volumeName = nullIndex >= 0 ? new string(buffer, 0, nullIndex) : new string(buffer);
+        return TryExtractVolumeGuid(volumeName);
+    }
+
+    internal static bool IsVolumeNukeOnDeleteEnabled(
+        string volumeRoot,
+        Func<string, string?>? volumeGuidResolver = null,
+        Func<string, object?>? registryValueReader = null)
+    {
+        try
+        {
+            string? guid = (volumeGuidResolver ?? TryGetVolumeGuid)(volumeRoot);
+            if (string.IsNullOrWhiteSpace(guid))
+                return false;
+
+            object? rawValue = registryValueReader != null
+                ? registryValueReader(guid)
+                : ReadBitBucketNukeOnDeleteValue(guid);
+
+            return rawValue switch
+            {
+                int i => i == 1,
+                uint u => u == 1,
+                long l => l == 1,
+                _ => false
+            };
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("读取卷回收站 NukeOnDelete 配置失败：{0}", ex.Message);
+            return false;
+        }
+    }
+
+    private static object? ReadBitBucketNukeOnDeleteValue(string volumeGuid)
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(BitBucketVolumeKeyPrefix + volumeGuid);
+        return key?.GetValue("NukeOnDelete");
+    }
+
     public async Task<int> RunAutoRecycleSweepAsync(
         IEnumerable<ShelfItem> trackedItems, AppSettings settings, CancellationToken ct = default)
     {
@@ -136,9 +393,10 @@ public sealed class FileSafetyService : IFileSafetyService
 
         ct.ThrowIfCancellationRequested();
 
-        // Directory-bound authorization: strictly require an explicit authorized directory
+        // Directory-bound authorization: strictly require an explicit local authorized directory
         // so auto-detect fallback (e.g. Downloads) or switching folders can never silently recycle files.
         if (NormalizePath(settings.AutoRecycleAuthorizedDirectory) is not { } directory ||
+            Path.GetPathRoot(directory) is not { Length: 3 } ||
             !IsSafeDirectory(directory))
             return 0;
 
@@ -180,12 +438,60 @@ public sealed class FileSafetyService : IFileSafetyService
     }
 
     public void RevealInExplorer(string filePath)
-        => RevealInExplorerCore(filePath, OpenFolderAndSelectItemNative, StartExplorerSelectFallback);
+    {
+        // Validate path synchronously so callers get immediate FileNotFoundException for invalid/missing targets,
+        // then dispatch cross-process Shell RPC onto a dedicated background STA thread so the UI thread never stalls.
+        string fullPath = ResolveExistingFilePath(filePath);
+        _ = DispatchRevealResolvedPathAsync(fullPath, OpenFolderAndSelectItemOnCurrentSta, StartExplorerSelectFallback);
+    }
 
     public void OpenFolder(string directoryPath)
     {
         if (Directory.Exists(directoryPath))
             StartExplorerOpenFolder(Path.GetFullPath(directoryPath));
+    }
+
+    internal static Task DispatchRevealInExplorerAsync(
+        string filePath,
+        Func<string, int> shellOpenAndSelect,
+        Action<string> fallbackStartExplorer)
+    {
+        string fullPath = ResolveExistingFilePath(filePath);
+        return DispatchRevealResolvedPathAsync(fullPath, shellOpenAndSelect, fallbackStartExplorer);
+    }
+
+    private static Task DispatchRevealResolvedPathAsync(
+        string fullPath,
+        Func<string, int> shellOpenAndSelect,
+        Action<string> fallbackStartExplorer)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            int hr = CoInitializeEx(0, CoinitApartmentThreaded | CoinitDisableOle1Dde);
+            bool uninitialize = hr == 0 || hr == SFalse;
+            try
+            {
+                RevealResolvedPathCore(fullPath, shellOpenAndSelect, fallbackStartExplorer);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("后台定位资源管理器文件失败：{0}", ex.Message);
+            }
+            finally
+            {
+                if (uninitialize)
+                    CoUninitialize();
+                completion.TrySetResult();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "LocalSendShelf RevealInExplorer STA"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return completion.Task;
     }
 
     internal static string ResolveExistingFilePath(string filePath)
@@ -215,11 +521,19 @@ public sealed class FileSafetyService : IFileSafetyService
         Action<string> fallbackStartExplorer)
     {
         string fullPath = ResolveExistingFilePath(filePath);
-        if (NormalizePath(fullPath) is { } localPath)
+        RevealResolvedPathCore(fullPath, shellOpenAndSelect, fallbackStartExplorer);
+    }
+
+    internal static void RevealResolvedPathCore(
+        string fullPath,
+        Func<string, int> shellOpenAndSelect,
+        Action<string> fallbackStartExplorer)
+    {
+        if (NormalizePath(fullPath) is { } shellPath)
         {
             try
             {
-                if (shellOpenAndSelect(localPath) == 0)
+                if (shellOpenAndSelect(shellPath) == 0)
                     return;
             }
             catch (Exception ex) when (ex is COMException or ExternalException)
@@ -262,8 +576,7 @@ public sealed class FileSafetyService : IFileSafetyService
 
         return RunInStaCom(() =>
         {
-            nint pidl = ILCreateFromPathW(fullPath);
-            if (pidl == 0)
+            if (!TryCreatePidlOnCurrentSta(fullPath, out nint pidl))
                 return false;
 
             try
@@ -272,27 +585,77 @@ public sealed class FileSafetyService : IFileSafetyService
             }
             finally
             {
-                ILFree(pidl);
+                Marshal.FreeCoTaskMem(pidl);
             }
         });
     }
 
     internal static int OpenFolderAndSelectItemNative(string fullPath)
-        => RunInStaCom(() =>
-        {
-            nint pidl = ILCreateFromPathW(fullPath);
-            if (pidl == 0)
-                return EFail;
+        => RunInStaCom(() => OpenFolderAndSelectItemOnCurrentSta(fullPath));
 
-            try
-            {
-                return SHOpenFolderAndSelectItems(pidl, 0, 0, 0);
-            }
-            finally
-            {
-                ILFree(pidl);
-            }
-        });
+    private static int OpenFolderAndSelectItemOnCurrentSta(string fullPath)
+    {
+        if (!TryCreatePidlOnCurrentSta(fullPath, out nint pidl))
+            return EFail;
+
+        try
+        {
+            return SHOpenFolderAndSelectItems(pidl, 0, 0, 0);
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(pidl);
+        }
+    }
+
+    private static bool TryCreatePidlOnCurrentSta(string fullPath, out nint pidl)
+    {
+        pidl = 0;
+        if (string.IsNullOrWhiteSpace(fullPath))
+            return false;
+
+        if (SHParseDisplayName(fullPath, 0, out pidl, 0, out _) == 0 && pidl != 0)
+            return true;
+
+        pidl = 0;
+        if (TryCreatePidlViaShellItem(fullPath, out pidl))
+            return true;
+
+        if (fullPath.Length >= 260 &&
+            fullPath.Length >= 3 &&
+            char.IsLetter(fullPath[0]) &&
+            fullPath[1] == ':' &&
+            !fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            string extended = @"\\?\" + fullPath;
+            if (SHParseDisplayName(extended, 0, out pidl, 0, out _) == 0 && pidl != 0)
+                return true;
+            pidl = 0;
+            if (TryCreatePidlViaShellItem(extended, out pidl))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryCreatePidlViaShellItem(string parsingPath, out nint pidl)
+    {
+        pidl = 0;
+        IShellItem? item = null;
+        try
+        {
+            Guid iid = IidIShellItem;
+            if (SHCreateItemFromParsingName(parsingPath, 0, ref iid, out item) != 0 || item == null)
+                return false;
+
+            return SHGetIDListFromObject(item, out pidl) == 0 && pidl != 0;
+        }
+        finally
+        {
+            if (item != null)
+                Marshal.ReleaseComObject(item);
+        }
+    }
 
     private static T RunInStaCom<T>(Func<T> action)
     {
@@ -349,11 +712,24 @@ public sealed class FileSafetyService : IFileSafetyService
         return result;
     }
 
-    private static string? NormalizePath(string? path)
+    internal static string? NormalizePath(string? path)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) ||
-            path.IndexOfAny(['\0', '*', '?']) >= 0 || path.AsSpan(2).Contains(':') ||
-            path[1] != ':')
+            path.IndexOfAny(['\0', '*', '?']) >= 0)
+            return null;
+
+        bool isDrivePath = path.Length >= 3 &&
+            char.IsLetter(path[0]) &&
+            path[1] == ':' &&
+            (path[2] == '\\' || path[2] == '/') &&
+            !path.AsSpan(2).Contains(':');
+
+        bool isUncPath = path.Length > 2 &&
+            path.StartsWith(@"\\", StringComparison.Ordinal) &&
+            path[2] is not ('\\' or '?' or '.') &&
+            !path.Contains(':');
+
+        if (!isDrivePath && !isUncPath)
             return null;
 
         try { return Path.GetFullPath(path); }
@@ -445,12 +821,45 @@ public sealed class FileSafetyService : IFileSafetyService
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
 
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumeNameForVolumeMountPointW(
+        string lpszVolumeMountPoint,
+        [Out] char[] lpszVolumeName,
+        uint cchBufferLength);
+
+    [DllImport("gdi32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteObject(nint hObject);
+
     [StructLayout(LayoutKind.Sequential)]
     private struct RecycleBinInfo
     {
         public int Size;
         public long Bytes;
         public long Items;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeSize
+    {
+        public int Width;
+        public int Height;
+    }
+
+    [Flags]
+    private enum Siigbf : uint
+    {
+        ResizeToFit = 0x00000000,
+        BiggerSizeOk = 0x00000001,
+        MemoryOnly = 0x00000002,
+        IconOnly = 0x00000004,
+        ThumbnailOnly = 0x00000008,
+        InCacheOnly = 0x00000010,
+        CropToSquare = 0x00000020,
+        WideThumbnails = 0x00000040,
+        IconBackground = 0x00000080,
+        ScaleUp = 0x00000100
     }
 
     [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
@@ -463,17 +872,31 @@ public sealed class FileSafetyService : IFileSafetyService
         ref Guid riid,
         [MarshalAs(UnmanagedType.Interface)] out IShellItem? ppv);
 
+    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int SHCreateItemFromParsingName(
+        string pszPath,
+        nint pbc,
+        ref Guid riid,
+        [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory? ppv);
+
+    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int SHParseDisplayName(
+        string pszName,
+        nint pbc,
+        out nint ppidl,
+        uint sfgaoIn,
+        out uint psfgaoOut);
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHGetIDListFromObject(
+        [MarshalAs(UnmanagedType.IUnknown)] object punk,
+        out nint ppidl);
+
     [DllImport("ole32.dll", ExactSpelling = true)]
     private static extern int CoInitializeEx(nint pvReserved, uint dwCoInit);
 
     [DllImport("ole32.dll", ExactSpelling = true)]
     private static extern void CoUninitialize();
-
-    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern nint ILCreateFromPathW(string pszPath);
-
-    [DllImport("shell32.dll", ExactSpelling = true)]
-    private static extern void ILFree(nint pidl);
 
     [DllImport("shell32.dll", ExactSpelling = true)]
     private static extern int SHOpenFolderAndSelectItems(
@@ -481,6 +904,15 @@ public sealed class FileSafetyService : IFileSafetyService
         uint cidl,
         nint apidl,
         uint dwFlags);
+
+    [ComImport]
+    [Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItemImageFactory
+    {
+        [PreserveSig]
+        int GetImage(NativeSize size, Siigbf flags, out nint phbm);
+    }
 
     [ComImport]
     [Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")]

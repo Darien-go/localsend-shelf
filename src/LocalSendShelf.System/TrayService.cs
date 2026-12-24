@@ -2,6 +2,7 @@ using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Constants;
+using LocalSendShelf.Core.Localization;
 
 namespace LocalSendShelf.System;
 
@@ -9,6 +10,10 @@ public sealed class TrayService : ITrayService
 {
     private NotifyIcon? _tray;
     private ContextMenuStrip? _menu;
+    private ToolStripMenuItem? _toggleItem;
+    private ToolStripMenuItem? _openFolderItem;
+    private ToolStripMenuItem? _settingsItem;
+    private ToolStripMenuItem? _exitItem;
     private Icon? _icon;
     private bool _disposed;
 
@@ -24,11 +29,19 @@ public sealed class TrayService : ITrayService
 
         _icon = DrawIcon();
         _menu = new ContextMenuStrip();
-        _menu.Items.Add("显示 / 隐藏面板", null, (_, _) => PrimaryClick?.Invoke(this, EventArgs.Empty));
-        _menu.Items.Add("打开接收文件夹", null, (_, _) => OpenFolderRequested?.Invoke(this, EventArgs.Empty));
-        _menu.Items.Add("设置...", null, (_, _) => OpenSettingsRequested?.Invoke(this, EventArgs.Empty));
+        _toggleItem = new ToolStripMenuItem(string.Empty, null, (_, _) => PrimaryClick?.Invoke(this, EventArgs.Empty));
+        _openFolderItem = new ToolStripMenuItem(string.Empty, null, (_, _) => OpenFolderRequested?.Invoke(this, EventArgs.Empty));
+        _settingsItem = new ToolStripMenuItem(string.Empty, null, (_, _) => OpenSettingsRequested?.Invoke(this, EventArgs.Empty));
+        _exitItem = new ToolStripMenuItem(string.Empty, null, (_, _) => ExitRequested?.Invoke(this, EventArgs.Empty));
+
+        _menu.Items.Add(_toggleItem);
+        _menu.Items.Add(_openFolderItem);
+        _menu.Items.Add(_settingsItem);
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("退出", null, (_, _) => ExitRequested?.Invoke(this, EventArgs.Empty));
+        _menu.Items.Add(_exitItem);
+
+        ApplyLabels();
+        UiStrings.LanguageChanged += OnLanguageChanged;
 
         _tray = new NotifyIcon { Text = AppConstants.AppName, Icon = _icon, ContextMenuStrip = _menu };
         _tray.MouseClick += (_, e) =>
@@ -37,6 +50,52 @@ public sealed class TrayService : ITrayService
                 PrimaryClick?.Invoke(this, EventArgs.Empty);
         };
         _tray.Visible = true;
+    }
+
+    public void RefreshLabels()
+    {
+        if (_disposed || _menu == null || _menu.IsDisposed)
+            return;
+
+        if (_menu.InvokeRequired)
+        {
+            try
+            {
+                _menu.BeginInvoke(ApplyLabels);
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+            {
+                // Tray menu is shutting down.
+            }
+            return;
+        }
+
+        ApplyLabels();
+    }
+
+    internal IReadOnlyList<string> GetMenuItemTexts()
+    {
+        if (_toggleItem == null || _openFolderItem == null || _settingsItem == null || _exitItem == null)
+            return [];
+
+        return [_toggleItem.Text ?? string.Empty, _openFolderItem.Text ?? string.Empty, _settingsItem.Text ?? string.Empty, _exitItem.Text ?? string.Empty];
+    }
+
+    private void OnLanguageChanged() => RefreshLabels();
+
+    private void ApplyLabels()
+    {
+        if (_disposed || _menu == null || _menu.IsDisposed)
+            return;
+
+        if (_toggleItem != null)
+            _toggleItem.Text = UiStrings.T("显示 / 隐藏面板", "Show / Hide Shelf");
+        if (_openFolderItem != null)
+            _openFolderItem.Text = UiStrings.T("打开接收文件夹", "Open Receive Folder");
+        if (_settingsItem != null)
+            _settingsItem.Text = UiStrings.T("设置...", "Settings...");
+        if (_exitItem != null)
+            _exitItem.Text = UiStrings.T("退出", "Exit");
     }
 
     public void UpdateStatusTooltip(string text)
@@ -56,6 +115,7 @@ public sealed class TrayService : ITrayService
     {
         if (_disposed) return;
         _disposed = true;
+        UiStrings.LanguageChanged -= OnLanguageChanged;
         if (_tray != null)
         {
             _tray.Visible = false;
@@ -63,7 +123,13 @@ public sealed class TrayService : ITrayService
             _tray = null;
         }
         _menu?.Dispose();
+        _menu = null;
+        _toggleItem = null;
+        _openFolderItem = null;
+        _settingsItem = null;
+        _exitItem = null;
         _icon?.Dispose();
+        _icon = null;
     }
 
     private static Icon DrawIcon()
