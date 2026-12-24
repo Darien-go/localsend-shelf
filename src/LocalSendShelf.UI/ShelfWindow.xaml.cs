@@ -76,7 +76,10 @@ public partial class ShelfWindow : Window
                 TimeSpan.FromMilliseconds(160)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
         _pressed = IsAnyMouseButtonDown();
-        _idle.Start();
+        if (!IsPinned)
+            _idle.Start();
+        else
+            _idle.Stop();
     }
 
     private void RepositionAndShowNoActivate()
@@ -152,11 +155,15 @@ public partial class ShelfWindow : Window
             return;
         }
 
-        // A taskbar click may itself be a tray toggle. Leave that click to the tray service.
+        // A taskbar or tray-overflow click may itself be a tray toggle. Leave that click to the tray service.
         bool clickedOutsideAboveTaskbar = click && IsCursorOutsideAboveTaskbar();
         if (clickedOutsideAboveTaskbar
             || Environment.TickCount64 - _lastActive >= _timeoutSeconds * 1000L)
+        {
+            if (clickedOutsideAboveTaskbar)
+                _shell.RecordAutoCollapseByOutsideClick();
             Collapse();
+        }
     }
 
     private static bool IsAnyMouseButtonDown()
@@ -164,6 +171,8 @@ public partial class ShelfWindow : Window
 
     private bool IsCursorOutsideAboveTaskbar()
     {
+        if (_integration.IsCursorOverTaskbarOrTrayOverflow())
+            return false;
         if (_handle == 0 || !GetCursorPos(out var pt) || !GetWindowRect(_handle, out var rect))
             return false;
         bool Inside(NativeRect r) => pt.X >= r.Left && pt.X < r.Right && pt.Y >= r.Top && pt.Y < r.Bottom;
@@ -206,7 +215,19 @@ public partial class ShelfWindow : Window
         _lastActive = Environment.TickCount64;
     }
 
-    private void KeepOpenClick(object sender, RoutedEventArgs e) => _lastActive = Environment.TickCount64;
+    private void KeepOpenClick(object sender, RoutedEventArgs e)
+    {
+        _lastActive = Environment.TickCount64;
+        if (IsPinned)
+        {
+            _idle.Stop();
+        }
+        else if (IsVisible)
+        {
+            _pressed = IsAnyMouseButtonDown();
+            _idle.Start();
+        }
+    }
     private void HideClick(object sender, RoutedEventArgs e) => Collapse();
     private void SettingsClick(object sender, RoutedEventArgs e) => _shell.OpenSettingsDialog();
     private void FolderClick(object sender, RoutedEventArgs e) => _shell.OpenReceiveFolder();

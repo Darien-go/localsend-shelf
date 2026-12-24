@@ -169,15 +169,41 @@
         <!-- Two-step confirmation overlay for B-tier auto-recycle -->
         <Grid Background="#99000000" Visibility="Collapsed" x:Name="Confirmation"
               KeyboardNavigation.TabNavigation="Cycle" AutomationProperties.Name="确认开启定时清理">
-            <Border Style="{StaticResource Card}" Width="380" Padding="24" VerticalAlignment="Center"
+            <Border Style="{StaticResource Card}" Width="420" Padding="24" VerticalAlignment="Center"
                     Background="{DynamicResource SurfaceElevated}" BorderBrush="{DynamicResource LineStrong}">
                 <StackPanel>
                     <TextBlock Text="确认开启原图定时清理？" FontSize="17" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
-                    <TextBlock Text="{Binding Text, ElementName=WarningText}" TextWrapping="Wrap" LineHeight="22"
-                               Foreground="{DynamicResource InkSecondary}" Margin="0,12"/>
+                    <TextBlock Text="将授权定时清理以下目录中通过 LocalSend 接收的超时图片："
+                               TextWrapping="Wrap" LineHeight="21"
+                               Foreground="{DynamicResource InkSecondary}" Margin="0,12,0,8"/>
+
+                    <!-- Highlighted monospace authorized directory box -->
+                    <Border Background="{DynamicResource SurfaceSubtle}"
+                            BorderBrush="{DynamicResource TintBorder}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
+                        <TextBlock x:Name="ConfirmPathText"
+                                   FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
+                                   FontSize="12.5" FontWeight="Bold"
+                                   Foreground="{DynamicResource AccentLight}"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+
+                    <!-- Amber warning when targeting the default Windows Downloads directory -->
+                    <Border x:Name="ConfirmDownloadsWarning" Visibility="Collapsed"
+                            Background="{DynamicResource WarningTint}"
+                            BorderBrush="{DynamicResource WarningBorder}"
+                            BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
+                        <TextBlock Text="注意：当前为系统默认「下载」目录，强烈建议先为 LocalSend 指定单独的接收文件夹再开启自动回收。"
+                                   Foreground="{DynamicResource Warning}"
+                                   FontSize="12" FontWeight="SemiBold"
+                                   TextWrapping="Wrap" LineHeight="19"/>
+                    </Border>
+
+                    <TextBlock Text="{Binding Text, ElementName=WarningText}" TextWrapping="Wrap" LineHeight="20"
+                               Foreground="{DynamicResource Muted}" FontSize="12" Margin="0,0,0,4"/>
                     <TextBlock Text="保存设置后生效；仅移入 Windows 回收站，不会直接永久删除。"
                                Style="{StaticResource Detail}"/>
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,22,0,0">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
                         <Button x:Name="Decline" Content="取消" Width="88" Click="DeclineClick"/>
                         <Button Content="确认开启" Style="{StaticResource Primary}" Margin="8,0,0,0" Width="96" Click="ConfirmClick"/>
                     </StackPanel>
