@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Models;
 using Xunit;
@@ -311,6 +312,115 @@ public sealed class FileSafetyTests
         var file = dir.CreateFile($"LocalSendShelf-test-{Guid.NewGuid():N}.jpg");
         Assert.True(await _service.MoveToRecycleBinAsync(file));
         Assert.False(File.Exists(file));
+    }
+
+    [Fact]
+    public void RevealInExplorer_ThrowsFileNotFoundForMissingEmptyDirectoryOrQuotedPaths()
+    {
+        using var dir = new TempDirectory();
+        Assert.Throws<FileNotFoundException>(() => _service.RevealInExplorer(""));
+        Assert.Throws<FileNotFoundException>(() => _service.RevealInExplorer("   "));
+        Assert.Throws<FileNotFoundException>(() => _service.RevealInExplorer(dir.FilePath("does-not-exist.jpg")));
+        Assert.Throws<FileNotFoundException>(() => _service.RevealInExplorer(dir.Root));
+        Assert.Throws<FileNotFoundException>(() => _service.RevealInExplorer(dir.FilePath("bad\"quote.jpg")));
+    }
+
+    [Fact]
+    public void BuildExplorerSelectArguments_HandlesSpacesCommasUnicodeAndRejectsQuotes()
+    {
+        using var dir = new TempDirectory();
+        string nestedDir = Path.Combine(dir.Root, "My Photos, 2026");
+        Directory.CreateDirectory(nestedDir);
+        string file = Path.Combine(nestedDir, "img (1), 风景.jpg");
+        File.WriteAllBytes(file, [1, 2, 3]);
+
+        string relativeLike = Path.Combine(nestedDir, ".", "sub", "..", "img (1), 风景.jpg");
+        string expectedFullPath = Path.GetFullPath(file);
+        string args = FileSafetyService.BuildExplorerSelectArguments(relativeLike);
+
+        Assert.Equal($"/select,\"{expectedFullPath}\"", args);
+        Assert.DoesNotContain("/select, ", args);
+
+        var startInfo = FileSafetyService.CreateExplorerSelectStartInfo(relativeLike);
+        Assert.False(startInfo.UseShellExecute);
+        Assert.EndsWith("explorer.exe", startInfo.FileName, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(args, startInfo.Arguments);
+
+        Assert.Throws<ArgumentException>(() => FileSafetyService.BuildExplorerSelectArguments(""));
+        Assert.Throws<ArgumentException>(() => FileSafetyService.BuildExplorerSelectArguments("   "));
+        Assert.Throws<ArgumentException>(() => FileSafetyService.BuildExplorerSelectArguments(@"C:\test\a""b.jpg"));
+        Assert.Throws<ArgumentException>(() => FileSafetyService.BuildExplorerSelectArguments("C:\\test\\a\0b.jpg"));
+        Assert.Throws<ArgumentException>(() => FileSafetyService.BuildExplorerSelectArguments("C:\\test\\a\r\nb.jpg"));
+    }
+
+    [Fact]
+    public void RevealInExplorerCore_UsesShellApiFirstAndFallsBackOnNonZeroOrComException()
+    {
+        using var dir = new TempDirectory();
+        string subDir = Path.Combine(dir.Root, "Folder With Space, Comma");
+        Directory.CreateDirectory(subDir);
+        string file = Path.Combine(subDir, "photo, 01 中文.jpg");
+        File.WriteAllBytes(file, [1, 2, 3]);
+        string nonNormalized = Path.Combine(subDir, ".", "photo, 01 中文.jpg");
+        string expectedFullPath = Path.GetFullPath(file);
+
+        // Shell API succeeds (returns 0): fallback must not be invoked.
+        string? shellPath = null;
+        string? fallbackPath = null;
+        FileSafetyService.RevealInExplorerCore(
+            nonNormalized,
+            p => { shellPath = p; return 0; },
+            p => fallbackPath = p);
+        Assert.Equal(expectedFullPath, shellPath);
+        Assert.Null(fallbackPath);
+
+        // Shell API returns non-zero HRESULT: safely fall back to explorer.exe.
+        shellPath = null;
+        fallbackPath = null;
+        FileSafetyService.RevealInExplorerCore(
+            nonNormalized,
+            p => { shellPath = p; return unchecked((int)0x80004005); },
+            p => fallbackPath = p);
+        Assert.Equal(expectedFullPath, shellPath);
+        Assert.Equal(expectedFullPath, fallbackPath);
+
+        // Shell API throws COMException: safely fall back to explorer.exe.
+        fallbackPath = null;
+        FileSafetyService.RevealInExplorerCore(
+            nonNormalized,
+            _ => throw new COMException("Simulated Shell failure"),
+            p => fallbackPath = p);
+        Assert.Equal(expectedFullPath, fallbackPath);
+    }
+
+    [Fact]
+    public async Task TryResolvePidl_ResolvesPathsWithSpacesCommasAndUnicodeInMtaAndSta()
+    {
+        using var dir = new TempDirectory();
+        string subDir = Path.Combine(dir.Root, "Album 2026, 杭州 & Space");
+        Directory.CreateDirectory(subDir);
+        string file = Path.Combine(subDir, "IMG_001, 原图 (1).jpg");
+        File.WriteAllBytes(file, [1, 2, 3]);
+        string fullPath = Path.GetFullPath(file);
+
+        // Verify from default/MTA thread.
+        Assert.True(FileSafetyService.TryResolvePidl(fullPath));
+        Assert.False(FileSafetyService.TryResolvePidl(Path.Combine(subDir, "missing, file.jpg")));
+
+        // Verify from explicit STA thread without popping up Explorer.
+        var staResult = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try { staResult.SetResult(FileSafetyService.TryResolvePidl(fullPath)); }
+            catch (Exception ex) { staResult.SetException(ex); }
+        })
+        {
+            IsBackground = true
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+
+        Assert.True(await staResult.Task.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     private sealed class ShellItem(string path) : FileSafetyService.IShellItem

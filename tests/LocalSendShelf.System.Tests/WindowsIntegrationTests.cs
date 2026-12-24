@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using LocalSendShelf.Core.Abstractions;
 using Xunit;
 using Wpf = System.Windows;
 
@@ -266,6 +267,101 @@ public sealed class WindowsIntegrationTests
         var drag = new DragDropService();
         Assert.False(drag.StartFileDrag([]));
         Assert.False(drag.StartFileDrag([dir.Root, dir.FilePath("missing.jpg")]));
+    }
+
+    [Theory]
+    [InlineData("Shell_TrayWnd", true)]
+    [InlineData("shell_traywnd", true)]
+    [InlineData("Shell_SecondaryTrayWnd", true)]
+    [InlineData("NotifyIconOverflowWindow", true)]
+    [InlineData("TopLevelWindowForOverflowXamlIsland", true)]
+    [InlineData("TOPLEVELWINDOWFOROVERFLOWXAMLISLAND", true)]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("CabinetWClass", false)]
+    [InlineData("Progman", false)]
+    [InlineData("Shell_TrayWnd_Extra", false)]
+    public void IsTaskbarOrTrayOverflowClassName_MatchesKnownShellClassesOnly(string? className, bool expected)
+    {
+        Assert.Equal(expected, WindowIntegrationService.IsTaskbarOrTrayOverflowClassName(className));
+    }
+
+    [Fact]
+    public void ContainsPoint_RespectsHalfOpenBoundsNegativeMonitorsAndEmptyRects()
+    {
+        var rect = new WindowIntegrationService.Rect { Left = 100, Top = 200, Right = 300, Bottom = 248 };
+        Assert.True(WindowIntegrationService.ContainsPoint(rect, 100, 200));
+        Assert.True(WindowIntegrationService.ContainsPoint(rect, 299, 247));
+        Assert.False(WindowIntegrationService.ContainsPoint(rect, 99, 200));
+        Assert.False(WindowIntegrationService.ContainsPoint(rect, 100, 199));
+        Assert.False(WindowIntegrationService.ContainsPoint(rect, 300, 200));
+        Assert.False(WindowIntegrationService.ContainsPoint(rect, 100, 248));
+        Assert.False(WindowIntegrationService.ContainsPoint(rect, 300, 248));
+
+        var secondary = new WindowIntegrationService.Rect { Left = -1920, Top = -48, Right = 0, Bottom = 0 };
+        Assert.True(WindowIntegrationService.ContainsPoint(secondary, -1920, -48));
+        Assert.True(WindowIntegrationService.ContainsPoint(secondary, -1, -1));
+        Assert.False(WindowIntegrationService.ContainsPoint(secondary, 0, -1));
+
+        var empty = new WindowIntegrationService.Rect { Left = 500, Top = 500, Right = 500, Bottom = 500 };
+        Assert.False(WindowIntegrationService.ContainsPoint(empty, 500, 500));
+    }
+
+    [Fact]
+    public void IsPointOverTaskbarOrTrayOverflow_EvaluatesRootClassAndVisibleCandidateRects()
+    {
+        var taskbarRect = new WindowIntegrationService.Rect { Left = 0, Top = 1032, Right = 1920, Bottom = 1080 };
+        var secondaryRect = new WindowIntegrationService.Rect { Left = -1920, Top = 1032, Right = 0, Bottom = 1080 };
+        var overflowRect = new WindowIntegrationService.Rect { Left = 1580, Top = 820, Right = 1760, Bottom = 1020 };
+
+        // Direct root-window class hit (Win11 XAML overflow flyout) succeeds even without candidate bounds.
+        Assert.True(WindowIntegrationService.IsPointOverTaskbarOrTrayOverflow(
+            1650, 900, "TopLevelWindowForOverflowXamlIsland", []));
+
+        // Hidden residual overflow window must NOT trigger a false positive.
+        Assert.False(WindowIntegrationService.IsPointOverTaskbarOrTrayOverflow(
+            1650, 900, "Chrome_WidgetWin_1",
+            [
+                ("TopLevelWindowForOverflowXamlIsland", false, overflowRect),
+                ("NotifyIconOverflowWindow", false, overflowRect)
+            ]));
+
+        // Visible Win11 XAML overflow flyout hit (including second instance).
+        Assert.True(WindowIntegrationService.IsPointOverTaskbarOrTrayOverflow(
+            1650, 900, "ApplicationFrameWindow",
+            [
+                ("TopLevelWindowForOverflowXamlIsland", false, new WindowIntegrationService.Rect()),
+                ("TopLevelWindowForOverflowXamlIsland", true, overflowRect)
+            ]));
+
+        // Visible secondary taskbar hit on negative monitor coordinates.
+        Assert.True(WindowIntegrationService.IsPointOverTaskbarOrTrayOverflow(
+            -500, 1050, null,
+            [
+                ("Shell_TrayWnd", true, taskbarRect),
+                ("Shell_SecondaryTrayWnd", true, secondaryRect)
+            ]));
+
+        // Visible non-shell window covering the cursor does not match.
+        Assert.False(WindowIntegrationService.IsPointOverTaskbarOrTrayOverflow(
+            1650, 900, "CabinetWClass",
+            [
+                ("CabinetWClass", true, overflowRect),
+                ("Shell_TrayWnd", true, taskbarRect)
+            ]));
+    }
+
+    [Fact]
+    public async Task IsCursorOverTaskbarOrTrayOverflow_LiveSmokeDoesNotThrow()
+    {
+        IWindowIntegrationService service = new WindowIntegrationService();
+        _ = service.IsCursorOverTaskbarOrTrayOverflow();
+
+        await RunStaAsync(() =>
+        {
+            _ = service.IsCursorOverTaskbarOrTrayOverflow();
+        });
     }
 
     private static Task RunStaAsync(Action action)

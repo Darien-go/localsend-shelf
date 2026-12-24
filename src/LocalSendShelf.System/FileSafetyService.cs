@@ -12,6 +12,11 @@ namespace LocalSendShelf.System;
 public sealed class FileSafetyService : IFileSafetyService
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const uint CoinitApartmentThreaded = 0x2;
+    private const uint CoinitDisableOle1Dde = 0x4;
+    private const int SFalse = 1;
+    private const int RpcEChangedMode = unchecked((int)0x80010106);
+    private const int EFail = unchecked((int)0x80004005);
 
     // IFileOperation flags: strictly recycle on delete, never silently permanently delete.
     private const uint FofSilent = 0x00000004;
@@ -175,15 +180,173 @@ public sealed class FileSafetyService : IFileSafetyService
     }
 
     public void RevealInExplorer(string filePath)
-    {
-        if (File.Exists(filePath))
-            StartExplorer(Path.GetFullPath(filePath), select: true);
-    }
+        => RevealInExplorerCore(filePath, OpenFolderAndSelectItemNative, StartExplorerSelectFallback);
 
     public void OpenFolder(string directoryPath)
     {
         if (Directory.Exists(directoryPath))
-            StartExplorer(Path.GetFullPath(directoryPath), select: false);
+            StartExplorerOpenFolder(Path.GetFullPath(directoryPath));
+    }
+
+    internal static string ResolveExistingFilePath(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || filePath.IndexOfAny(['"', '\0', '\r', '\n']) >= 0)
+            throw new FileNotFoundException("找不到要定位的文件。", filePath);
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(filePath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new FileNotFoundException("找不到要定位的文件。", filePath, ex);
+        }
+
+        if (!File.Exists(fullPath))
+            throw new FileNotFoundException("找不到要定位的文件。", fullPath);
+
+        return fullPath;
+    }
+
+    internal static void RevealInExplorerCore(
+        string filePath,
+        Func<string, int> shellOpenAndSelect,
+        Action<string> fallbackStartExplorer)
+    {
+        string fullPath = ResolveExistingFilePath(filePath);
+        if (NormalizePath(fullPath) is { } localPath)
+        {
+            try
+            {
+                if (shellOpenAndSelect(localPath) == 0)
+                    return;
+            }
+            catch (Exception ex) when (ex is COMException or ExternalException)
+            {
+                Trace.TraceWarning("Shell 定位文件失败，降级到 explorer.exe：{0}", ex.Message);
+            }
+        }
+
+        fallbackStartExplorer(fullPath);
+    }
+
+    internal static string BuildExplorerSelectArguments(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+            throw new ArgumentException("文件路径不能为空。", nameof(fullPath));
+        if (fullPath.IndexOfAny(['"', '\0', '\r', '\n']) >= 0)
+            throw new ArgumentException("文件路径包含非法引号或控制字符。", nameof(fullPath));
+
+        string normalized = Path.GetFullPath(fullPath);
+        if (normalized.IndexOfAny(['"', '\0', '\r', '\n']) >= 0)
+            throw new ArgumentException("文件路径包含非法引号或控制字符。", nameof(fullPath));
+
+        return $"/select,\"{normalized}\"";
+    }
+
+    internal static ProcessStartInfo CreateExplorerSelectStartInfo(string fullPath)
+    {
+        string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        return new ProcessStartInfo(explorer)
+        {
+            Arguments = BuildExplorerSelectArguments(fullPath),
+            UseShellExecute = false
+        };
+    }
+
+    internal static bool TryResolvePidl(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+            return false;
+
+        return RunInStaCom(() =>
+        {
+            nint pidl = ILCreateFromPathW(fullPath);
+            if (pidl == 0)
+                return false;
+
+            try
+            {
+                return true;
+            }
+            finally
+            {
+                ILFree(pidl);
+            }
+        });
+    }
+
+    internal static int OpenFolderAndSelectItemNative(string fullPath)
+        => RunInStaCom(() =>
+        {
+            nint pidl = ILCreateFromPathW(fullPath);
+            if (pidl == 0)
+                return EFail;
+
+            try
+            {
+                return SHOpenFolderAndSelectItems(pidl, 0, 0, 0);
+            }
+            finally
+            {
+                ILFree(pidl);
+            }
+        });
+
+    private static T RunInStaCom<T>(Func<T> action)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+        {
+            int hr = CoInitializeEx(0, CoinitApartmentThreaded | CoinitDisableOle1Dde);
+            if (hr == 0 || hr == SFalse)
+            {
+                try
+                {
+                    return action();
+                }
+                finally
+                {
+                    CoUninitialize();
+                }
+            }
+
+            if (hr != RpcEChangedMode)
+                return action();
+        }
+
+        T result = default!;
+        Exception? captured = null;
+        var thread = new Thread(() =>
+        {
+            int hr = CoInitializeEx(0, CoinitApartmentThreaded | CoinitDisableOle1Dde);
+            bool uninitialize = hr == 0 || hr == SFalse;
+            try
+            {
+                result = action();
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+            finally
+            {
+                if (uninitialize)
+                    CoUninitialize();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "LocalSendShelf Shell STA"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        if (captured != null)
+            global::System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(captured).Throw();
+
+        return result;
     }
 
     private static string? NormalizePath(string? path)
@@ -249,12 +412,16 @@ public sealed class FileSafetyService : IFileSafetyService
         return ReadSnapshot(path) == expected ? expected : null;
     }
 
-    private static void StartExplorer(string path, bool select)
+    private static void StartExplorerSelectFallback(string fullPath)
+    {
+        using var process = Process.Start(CreateExplorerSelectStartInfo(fullPath));
+    }
+
+    private static void StartExplorerOpenFolder(string directoryPath)
     {
         string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
         var start = new ProcessStartInfo(explorer) { UseShellExecute = false };
-        if (select) start.ArgumentList.Add("/select,");
-        start.ArgumentList.Add(path);
+        start.ArgumentList.Add(directoryPath);
         using var process = Process.Start(start);
     }
 
@@ -295,6 +462,25 @@ public sealed class FileSafetyService : IFileSafetyService
         nint pbc,
         ref Guid riid,
         [MarshalAs(UnmanagedType.Interface)] out IShellItem? ppv);
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern int CoInitializeEx(nint pvReserved, uint dwCoInit);
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern void CoUninitialize();
+
+    [DllImport("shell32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern nint ILCreateFromPathW(string pszPath);
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern void ILFree(nint pidl);
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHOpenFolderAndSelectItems(
+        nint pidlFolder,
+        uint cidl,
+        nint apidl,
+        uint dwFlags);
 
     [ComImport]
     [Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")]

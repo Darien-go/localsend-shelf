@@ -13,8 +13,17 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
     private const int SwHide = 0, SwShowNoActivate = 4;
     private const uint SwpNoSize = 1, SwpNoMove = 2, SwpNoActivate = 0x10, SwpShowWindow = 0x40;
     private const uint MonitorDefaultToPrimary = 1, MdtEffectiveDpi = 0, DefaultDpi = 96;
+    private const uint GaRoot = 2;
+    private const int MaxEnumeratedWindowsPerClass = 64;
     private static readonly nint HwndTopmost = -1;
     private static readonly HwndSourceHook MouseHook = PreventActivation;
+    private static readonly string[] TaskbarAndTrayOverflowClassNames =
+    [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland"
+    ];
 
     public void ConfigureShelfWindow(nint hwnd)
     {
@@ -245,6 +254,102 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
     public bool IsFullscreenAppActive() =>
         SHQueryUserNotificationState(out int state) == 0 && state is 2 or 3 or 4;
 
+    public bool IsCursorOverTaskbarOrTrayOverflow()
+    {
+        if (!GetCursorPos(out var pt))
+            return false;
+
+        string? rootClassAtPoint = null;
+        nint pointHwnd = WindowFromPoint(pt);
+        if (pointHwnd != 0)
+        {
+            nint rootHwnd = GetAncestor(pointHwnd, GaRoot);
+            if (rootHwnd == 0)
+                rootHwnd = pointHwnd;
+
+            if (IsWindowVisible(rootHwnd))
+                rootClassAtPoint = GetWindowClassName(rootHwnd);
+        }
+
+        return IsPointOverTaskbarOrTrayOverflow(
+            pt.X,
+            pt.Y,
+            rootClassAtPoint,
+            EnumerateTaskbarAndTrayOverflowWindows());
+    }
+
+    internal static bool IsTaskbarOrTrayOverflowClassName(string? className)
+    {
+        if (string.IsNullOrWhiteSpace(className))
+            return false;
+
+        foreach (string known in TaskbarAndTrayOverflowClassNames)
+        {
+            if (string.Equals(className, known, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    internal static bool ContainsPoint(Rect rect, int x, int y) =>
+        x >= rect.Left && x < rect.Right && y >= rect.Top && y < rect.Bottom;
+
+    internal static bool IsPointOverTaskbarOrTrayOverflow(
+        int x,
+        int y,
+        string? rootWindowClassAtPoint,
+        IEnumerable<(string? ClassName, bool IsVisible, Rect Bounds)> candidateWindows)
+    {
+        if (IsTaskbarOrTrayOverflowClassName(rootWindowClassAtPoint))
+            return true;
+
+        foreach (var (className, isVisible, bounds) in candidateWindows)
+        {
+            if (isVisible &&
+                IsTaskbarOrTrayOverflowClassName(className) &&
+                ContainsPoint(bounds, x, y))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<(string? ClassName, bool IsVisible, Rect Bounds)> EnumerateTaskbarAndTrayOverflowWindows()
+    {
+        foreach (string className in TaskbarAndTrayOverflowClassNames)
+        {
+            nint current = 0;
+            for (int i = 0; i < MaxEnumeratedWindowsPerClass; i++)
+            {
+                current = FindWindowExW(0, current, className, null);
+                if (current == 0)
+                    break;
+
+                if (IsWindowVisible(current) && GetWindowRect(current, out var bounds))
+                    yield return (className, true, bounds);
+            }
+        }
+    }
+
+    private static string? GetWindowClassName(nint hwnd)
+    {
+        if (hwnd == 0)
+            return null;
+
+        var buffer = new char[256];
+        int length = GetClassNameW(hwnd, buffer, buffer.Length);
+        return length > 0 ? new string(buffer, 0, length) : null;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativePoint
+    {
+        public int X, Y;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct Rect
     {
@@ -275,6 +380,20 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
     private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
     [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern nint FindWindowW(string? className, string? windowName);
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern nint FindWindowExW(nint hwndParent, nint hwndChildAfter, string? className, string? windowName);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint point);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint WindowFromPoint(NativePoint point);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetAncestor(nint hwnd, uint gaFlags);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(nint hwnd);
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(nint hwnd, [Out] char[] className, int maxCount);
     [DllImport("user32.dll")]
     private static extern nint MonitorFromWindow(nint hwnd, uint flags);
     [DllImport("user32.dll")]
