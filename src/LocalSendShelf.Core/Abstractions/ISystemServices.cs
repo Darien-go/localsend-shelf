@@ -5,6 +5,10 @@ namespace LocalSendShelf.Core.Abstractions;
 public interface ILocalSendDiscoveryService
 {
     LocalSendDirectoryProbeResult DetectReceiveDirectory();
+
+    /// <summary>Resolve the user's actual Windows Downloads folder (respecting folder redirection via FOLDERID_Downloads).</summary>
+    string GetSystemDownloadsDirectory()
+        => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
 }
 
 public interface IFileWatcherService : IDisposable
@@ -13,6 +17,7 @@ public interface IFileWatcherService : IDisposable
     string? CurrentDirectory { get; }
     void Start(string directoryPath);
     void Stop();
+    void SetIncludeNonImageFiles(bool include) { }
 }
 
 public interface ITrayService : IDisposable
@@ -25,6 +30,7 @@ public interface ITrayService : IDisposable
     void Initialize();
     void UpdateStatusTooltip(string text);
     void ShowSubtleBalloonIfNeeded(string title, string message);
+    void RefreshLabels() { }
 }
 
 public interface IWindowIntegrationService
@@ -85,12 +91,37 @@ public interface IClipboardService
         string compatibleFilePath,
         byte[] pngBytes,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Copy an image directly from a compatible local file path in a single decode pass (PNG + CF_DIB, serialized STA).
+    /// </summary>
+    Task CopyImageFromFileAsync(
+        string imageFilePath,
+        CancellationToken ct = default)
+        => CopyImageForWebAndSocialAsync(imageFilePath, Array.Empty<byte>(), ct);
+
+    /// <summary>Copy one or more files to the clipboard as a native CF_HDROP file drop list.</summary>
+    Task CopyFilesAsync(
+        IReadOnlyList<string> filePaths,
+        CancellationToken ct = default)
+        => Task.CompletedTask;
 }
 
 public interface IFileSafetyService
 {
     /// <summary>Capture a stable local NTFS file identity (volume serial + file index) for safe re-verification; returns null if unavailable or reparse point.</summary>
     string? CaptureFileIdentity(string filePath) => null;
+
+    /// <summary>
+    /// Extract a Windows Shell thumbnail or file icon as a cached PNG for non-image files (e.g. MP4, MOV, PDF, DOCX).
+    /// Returns null when unavailable; never throws on unsupported files.
+    /// </summary>
+    Task<string?> TryExtractShellPreviewAsync(
+        string filePath,
+        string cacheRootDirectory,
+        int maxPixelSize = 256,
+        CancellationToken ct = default)
+        => Task.FromResult<string?>(null);
 
     /// <summary>Safely move a file into the Windows Recycle Bin (undoable, never permanent delete).</summary>
     Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default);

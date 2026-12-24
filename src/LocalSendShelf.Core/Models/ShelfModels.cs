@@ -1,3 +1,5 @@
+using LocalSendShelf.Core.Constants;
+
 namespace LocalSendShelf.Core.Models;
 
 public enum ShelfItemStatus
@@ -22,6 +24,8 @@ public sealed record ShelfItem
 
     public bool IsHeic => Extension.Equals(".heic", StringComparison.OrdinalIgnoreCase)
                        || Extension.Equals(".heif", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsImage => AppConstants.IsSupportedImageExtension(Extension);
 
     public bool IsPinned { get; init; }
     public ShelfItemStatus Status { get; init; } = ShelfItemStatus.Pending;
@@ -51,6 +55,8 @@ public sealed record AppSettings
     public long MaxCacheSizeBytes { get; init; } = 512L * 1024 * 1024;
     public int CacheTtlHours { get; init; } = 24;
     public bool LaunchAtStartup { get; init; } = false;
+    public string UiLanguage { get; init; } = "auto";
+    public bool IncludeNonImageFiles { get; init; } = true;
 
     // View-only auto-dismiss from Shelf panel (NEVER deletes or moves original files)
     public bool EnableAutoDismissFromShelf { get; init; } = true;

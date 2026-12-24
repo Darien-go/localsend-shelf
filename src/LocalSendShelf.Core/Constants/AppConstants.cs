@@ -23,8 +23,55 @@ public static class AppConstants
         ".heif"
     };
 
+    public static readonly IReadOnlySet<string> IgnoredTransferExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ".tmp",
+        ".temp",
+        ".part",
+        ".partial",
+        ".crdownload",
+        ".download",
+        ".opdownload",
+        ".ini",
+        ".db",
+        ".lnk",
+        ".url",
+        ".bak"
+    };
+
     public static bool IsSupportedImageExtension(string? extension)
         => !string.IsNullOrWhiteSpace(extension) && SupportedImageExtensions.Contains(extension.Trim());
+
+    public static bool IsIgnoredTransferFile(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+            return true;
+
+        string fileName = Path.GetFileName(filePath);
+        if (string.IsNullOrWhiteSpace(fileName))
+            return true;
+
+        if (fileName[0] == '.' || fileName[0] == '~')
+            return true;
+
+        if (fileName.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("thumbs.db", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string? ext = Path.GetExtension(fileName);
+        return !string.IsNullOrWhiteSpace(ext) && IgnoredTransferExtensions.Contains(ext.Trim());
+    }
+
+    public static bool IsSupportedShelfFile(string? filePath, bool includeNonImageFiles)
+    {
+        if (IsIgnoredTransferFile(filePath))
+            return false;
+
+        if (IsSupportedImageFile(filePath))
+            return true;
+
+        return includeNonImageFiles;
+    }
 
     public static bool IsSupportedImageFile(string? filePath)
     {
