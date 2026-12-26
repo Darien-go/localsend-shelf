@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="LocalSendShelf.System.Tests" />
+    <EmbeddedResource Include="Assets\LocalSendShelf.ico" />
     <ProjectReference Include="..\LocalSendShelf.Core\LocalSendShelf.Core.csproj" />
   </ItemGroup>
 </Project>

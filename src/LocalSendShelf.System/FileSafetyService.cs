@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Constants;
@@ -42,7 +43,18 @@ public sealed class FileSafetyService : IFileSafetyService
     public string? CaptureFileIdentity(string filePath)
         => NormalizePath(filePath) is { } path ? ReadSnapshot(path)?.Identity : null;
 
-    public Task<string?> TryExtractShellPreviewAsync(
+    public async Task<string?> TryExtractShellPreviewAsync(
+        string filePath,
+        string cacheRootDirectory,
+        int maxPixelSize = 256,
+        CancellationToken ct = default)
+    {
+        ShellPreviewResult? result = await TryExtractShellPreviewWithKindAsync(
+            filePath, cacheRootDirectory, maxPixelSize, ct).ConfigureAwait(false);
+        return result?.PreviewPath;
+    }
+
+    public Task<ShellPreviewResult?> TryExtractShellPreviewWithKindAsync(
         string filePath,
         string cacheRootDirectory,
         int maxPixelSize = 256,
@@ -51,33 +63,36 @@ public sealed class FileSafetyService : IFileSafetyService
         if (ct.IsCancellationRequested ||
             string.IsNullOrWhiteSpace(filePath) ||
             string.IsNullOrWhiteSpace(cacheRootDirectory))
-            return Task.FromResult<string?>(null);
+            return Task.FromResult<ShellPreviewResult?>(null);
 
         string? fullPath = NormalizePath(filePath);
         if (fullPath == null)
-            return Task.FromResult<string?>(null);
+            return Task.FromResult<ShellPreviewResult?>(null);
 
         int clampedSize = Math.Clamp(maxPixelSize, 32, 1024);
-        string cachePath;
+        string thumbCachePath;
+        string iconCachePath;
         try
         {
             if (!File.Exists(fullPath))
-                return Task.FromResult<string?>(null);
+                return Task.FromResult<ShellPreviewResult?>(null);
 
             var info = new FileInfo(fullPath);
-            cachePath = BuildShellPreviewCachePath(
-                fullPath, info.Length, info.LastWriteTimeUtc.Ticks, cacheRootDirectory, clampedSize);
+            thumbCachePath = BuildShellPreviewCachePath(
+                fullPath, info.Length, info.LastWriteTimeUtc.Ticks, cacheRootDirectory, clampedSize, ShellPreviewKind.Thumbnail);
+            iconCachePath = BuildShellPreviewCachePath(
+                fullPath, info.Length, info.LastWriteTimeUtc.Ticks, cacheRootDirectory, clampedSize, ShellPreviewKind.Icon);
 
-            if (File.Exists(cachePath) && new FileInfo(cachePath).Length > 0)
-                return Task.FromResult<string?>(cachePath);
+            if (TryReadCachedShellPreview(thumbCachePath, iconCachePath) is { } cached)
+                return Task.FromResult<ShellPreviewResult?>(cached);
         }
         catch (Exception ex)
         {
             Trace.TraceWarning("准备 Shell 缩略图缓存失败：{0}", ex.Message);
-            return Task.FromResult<string?>(null);
+            return Task.FromResult<ShellPreviewResult?>(null);
         }
 
-        var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tcs = new TaskCompletionSource<ShellPreviewResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             int hrCo = CoInitializeEx(0, CoinitApartmentThreaded | CoinitDisableOle1Dde);
@@ -90,7 +105,8 @@ public sealed class FileSafetyService : IFileSafetyService
                     return;
                 }
 
-                string? result = ExtractShellPreviewOnCurrentSta(fullPath, cachePath, clampedSize, ct);
+                ShellPreviewResult? result = ExtractShellPreviewOnCurrentSta(
+                    fullPath, thumbCachePath, iconCachePath, clampedSize, ct);
                 tcs.TrySetResult(result);
             }
             catch (Exception ex)
@@ -118,26 +134,45 @@ public sealed class FileSafetyService : IFileSafetyService
         long fileSizeBytes,
         long lastWriteUtcTicks,
         string cacheRootDirectory,
-        int maxPixelSize)
+        int maxPixelSize,
+        ShellPreviewKind kind = ShellPreviewKind.Icon)
     {
         int clampedSize = Math.Clamp(maxPixelSize, 32, 1024);
-        string key = $"v1|{fullPath.ToUpperInvariant()}|{fileSizeBytes}|{lastWriteUtcTicks}|{clampedSize}";
+        string key = $"v2|{fullPath.ToUpperInvariant()}|{fileSizeBytes}|{lastWriteUtcTicks}|{clampedSize}";
         byte[] hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(key));
         string hash = Convert.ToHexString(hashBytes, 0, 16).ToLowerInvariant();
-        return Path.Combine(cacheRootDirectory, "shell-icons", $"{hash}.png");
+        string suffix = kind switch
+        {
+            ShellPreviewKind.Thumbnail => "_thumb.png",
+            ShellPreviewKind.Icon => "_icon.png",
+            _ => ".png"
+        };
+        return Path.Combine(cacheRootDirectory, "shell-icons", $"{hash}{suffix}");
     }
 
-    private static string? ExtractShellPreviewOnCurrentSta(
+    private static ShellPreviewResult? TryReadCachedShellPreview(string thumbCachePath, string iconCachePath)
+    {
+        if (File.Exists(thumbCachePath) && new FileInfo(thumbCachePath).Length > 0)
+            return new ShellPreviewResult(thumbCachePath, ShellPreviewKind.Thumbnail);
+
+        if (File.Exists(iconCachePath) && new FileInfo(iconCachePath).Length > 0)
+            return new ShellPreviewResult(iconCachePath, ShellPreviewKind.Icon);
+
+        return null;
+    }
+
+    private static ShellPreviewResult? ExtractShellPreviewOnCurrentSta(
         string fullPath,
-        string cachePath,
+        string thumbCachePath,
+        string iconCachePath,
         int pixelSize,
         CancellationToken ct)
     {
         if (ct.IsCancellationRequested)
             return null;
 
-        if (File.Exists(cachePath) && new FileInfo(cachePath).Length > 0)
-            return cachePath;
+        if (TryReadCachedShellPreview(thumbCachePath, iconCachePath) is { } cached)
+            return cached;
 
         IShellItemImageFactory? factory = null;
         nint hBitmap = 0;
@@ -149,8 +184,16 @@ public sealed class FileSafetyService : IFileSafetyService
                 return null;
 
             var nativeSize = new NativeSize { Width = pixelSize, Height = pixelSize };
+            ShellPreviewKind kind;
+            string cachePath;
+
             hr = factory.GetImage(nativeSize, Siigbf.ResizeToFit | Siigbf.ThumbnailOnly, out hBitmap);
-            if (hr != 0 || hBitmap == 0)
+            if (hr == 0 && hBitmap != 0)
+            {
+                kind = ShellPreviewKind.Thumbnail;
+                cachePath = thumbCachePath;
+            }
+            else
             {
                 if (hBitmap != 0)
                 {
@@ -164,17 +207,15 @@ public sealed class FileSafetyService : IFileSafetyService
                 hr = factory.GetImage(nativeSize, Siigbf.ResizeToFit | Siigbf.IconOnly, out hBitmap);
                 if (hr != 0 || hBitmap == 0)
                     return null;
+
+                kind = ShellPreviewKind.Icon;
+                cachePath = iconCachePath;
             }
 
             if (ct.IsCancellationRequested)
                 return null;
 
-            BitmapSource bitmap = Imaging.CreateBitmapSourceFromHBitmap(
-                hBitmap,
-                nint.Zero,
-                Wpf.Int32Rect.Empty,
-                BitmapSizeOptions.FromEmptyOptions());
-            bitmap.Freeze();
+            BitmapSource bitmap = ConvertHBitmapToBitmapSource(hBitmap);
 
             byte[] pngBytes;
             using (var memoryStream = new MemoryStream())
@@ -198,11 +239,11 @@ public sealed class FileSafetyService : IFileSafetyService
             {
                 File.WriteAllBytes(tempPath, pngBytes);
                 File.Move(tempPath, cachePath, overwrite: true);
-                return cachePath;
+                return new ShellPreviewResult(cachePath, kind);
             }
             catch (IOException) when (File.Exists(cachePath) && new FileInfo(cachePath).Length > 0)
             {
-                return cachePath;
+                return new ShellPreviewResult(cachePath, kind);
             }
             finally
             {
@@ -222,6 +263,90 @@ public sealed class FileSafetyService : IFileSafetyService
             if (factory != null)
                 Marshal.FinalReleaseComObject(factory);
         }
+    }
+
+    internal static BitmapSource ConvertHBitmapToBitmapSource(nint hBitmap)
+    {
+        if (hBitmap != 0 &&
+            GetObjectW(hBitmap, Marshal.SizeOf<NativeBitmap>(), out NativeBitmap bm) > 0 &&
+            bm.Width > 0 &&
+            bm.Height != 0 &&
+            bm.BitsPixel == 32)
+        {
+            int width = bm.Width;
+            int height = Math.Abs(bm.Height);
+            nint hdc = GetDC(0);
+            if (hdc != 0)
+            {
+                try
+                {
+                    var bmi = new BitmapInfo
+                    {
+                        Header = new BitmapInfoHeader
+                        {
+                            Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(),
+                            Width = width,
+                            Height = -height, // Top-Down DIB
+                            Planes = 1,
+                            BitCount = 32,
+                            Compression = BiRgb
+                        }
+                    };
+
+                    byte[] bgraPixels = new byte[checked(width * height * 4)];
+                    int scanLines = GetDIBits(hdc, hBitmap, 0, (uint)height, bgraPixels, ref bmi, DibRgbColors);
+                    if (scanLines > 0)
+                        return CreateBitmapSourceFrom32bppDib(width, height, bgraPixels);
+                }
+                finally
+                {
+                    _ = ReleaseDC(0, hdc);
+                }
+            }
+        }
+
+        BitmapSource fallback = Imaging.CreateBitmapSourceFromHBitmap(
+            hBitmap,
+            nint.Zero,
+            Wpf.Int32Rect.Empty,
+            BitmapSizeOptions.FromEmptyOptions());
+        fallback.Freeze();
+        return fallback;
+    }
+
+    internal static BitmapSource CreateBitmapSourceFrom32bppDib(int width, int height, byte[] bgraPixels)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        ArgumentNullException.ThrowIfNull(bgraPixels);
+
+        int stride = checked(width * 4);
+        int requiredBytes = checked(stride * height);
+        if (bgraPixels.Length < requiredBytes)
+            throw new ArgumentException("BGRA 像素缓冲区长度不足。", nameof(bgraPixels));
+
+        bool hasNonZeroAlpha = false;
+        for (int i = 3; i < requiredBytes; i += 4)
+        {
+            if (bgraPixels[i] != 0)
+            {
+                hasNonZeroAlpha = true;
+                break;
+            }
+        }
+
+        PixelFormat format = hasNonZeroAlpha ? PixelFormats.Bgra32 : PixelFormats.Bgr32;
+        BitmapSource source = BitmapSource.Create(
+            width,
+            height,
+            96,
+            96,
+            format,
+            null,
+            bgraPixels,
+            stride);
+        source.Freeze();
+        return source;
     }
 
     public Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default)
@@ -828,9 +953,66 @@ public sealed class FileSafetyService : IFileSafetyService
         [Out] char[] lpszVolumeName,
         uint cchBufferLength);
 
+    private const uint BiRgb = 0;
+    private const uint DibRgbColors = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeBitmap
+    {
+        public int Type;
+        public int Width;
+        public int Height;
+        public int WidthBytes;
+        public ushort Planes;
+        public ushort BitsPixel;
+        public nint Bits;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BitmapInfoHeader
+    {
+        public uint Size;
+        public int Width;
+        public int Height;
+        public ushort Planes;
+        public ushort BitCount;
+        public uint Compression;
+        public uint SizeImage;
+        public int XPelsPerMeter;
+        public int YPelsPerMeter;
+        public uint ClrUsed;
+        public uint ClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BitmapInfo
+    {
+        public BitmapInfoHeader Header;
+        public uint Colors;
+    }
+
     [DllImport("gdi32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DeleteObject(nint hObject);
+
+    [DllImport("gdi32.dll", ExactSpelling = true)]
+    private static extern int GetObjectW(nint hObject, int cbBuffer, out NativeBitmap lpvObject);
+
+    [DllImport("gdi32.dll", ExactSpelling = true)]
+    private static extern int GetDIBits(
+        nint hdc,
+        nint hbm,
+        uint start,
+        uint cLines,
+        [Out] byte[] lpvBits,
+        ref BitmapInfo lpbmi,
+        uint usage);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern nint GetDC(nint hWnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int ReleaseDC(nint hWnd, nint hDC);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RecycleBinInfo

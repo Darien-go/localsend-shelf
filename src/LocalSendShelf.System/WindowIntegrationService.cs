@@ -15,6 +15,12 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
     private const uint MonitorDefaultToPrimary = 1, MdtEffectiveDpi = 0, DefaultDpi = 96;
     private const uint GaRoot = 2;
     private const int MaxEnumeratedWindowsPerClass = 64;
+    private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaWindowCornerPreference = 33;
+    private const int DwmwaBorderColor = 34;
+    private const int DwmwaCaptionColor = 35;
+    private const int DwmwaSystemBackdropType = 38;
+    private const uint DwmwcpRound = 2;
     private static readonly nint HwndTopmost = -1;
     private static readonly HwndSourceHook MouseHook = PreventActivation;
     private static readonly string[] TaskbarAndTrayOverflowClassNames =
@@ -51,11 +57,42 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
 
     public void ApplyWin11Backdrop(nint hwnd, bool darkMode)
     {
-        const int immersiveDarkMode = 20, cornerPreference = 33, backdropType = 38;
-        int dark = darkMode ? 1 : 0, round = 2, transientWindow = 3;
-        DwmSetWindowAttribute(hwnd, immersiveDarkMode, ref dark, sizeof(int));
-        DwmSetWindowAttribute(hwnd, cornerPreference, ref round, sizeof(int));
-        DwmSetWindowAttribute(hwnd, backdropType, ref transientWindow, sizeof(int));
+        int dark = darkMode ? 1 : 0, round = (int)DwmwcpRound, transientWindow = 3;
+        DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref dark, sizeof(int));
+        DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref round, sizeof(int));
+        DwmSetWindowAttribute(hwnd, DwmwaSystemBackdropType, ref transientWindow, sizeof(int));
+    }
+
+    public void ApplyWindowChromePolish(nint hwnd, bool isMainShelf, uint borderColorRef, uint captionColorRef)
+    {
+        if (hwnd == 0)
+            return;
+
+        foreach (var (attribute, value) in BuildWindowChromePolishAttributes(isMainShelf, borderColorRef, captionColorRef))
+        {
+            uint nativeValue = value;
+            _ = DwmSetWindowAttribute(hwnd, attribute, ref nativeValue, sizeof(uint));
+        }
+    }
+
+    internal static IReadOnlyList<(int Attribute, uint Value)> BuildWindowChromePolishAttributes(
+        bool isMainShelf,
+        uint borderColorRef,
+        uint captionColorRef)
+    {
+        var attributes = new List<(int Attribute, uint Value)>(4)
+        {
+            (DwmwaUseImmersiveDarkMode, 1u),
+            (DwmwaWindowCornerPreference, DwmwcpRound)
+        };
+
+        if (borderColorRef != 0)
+            attributes.Add((DwmwaBorderColor, borderColorRef));
+
+        if (!isMainShelf && captionColorRef != 0)
+            attributes.Add((DwmwaCaptionColor, captionColorRef));
+
+        return attributes;
     }
 
     public bool IsSystemDarkModeEnabled()
@@ -378,6 +415,8 @@ public sealed class WindowIntegrationService : IWindowIntegrationService
     private static extern bool GetWindowRect(nint hwnd, out Rect rect);
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref uint value, int size);
     [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern nint FindWindowW(string? className, string? windowName);
     [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
