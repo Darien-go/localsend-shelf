@@ -225,6 +225,103 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public void Decode_NonImageFile_WithThumbnailAndIconKinds_SetsPreviewKindCorrectly()
+    {
+        string mp4Path = Path.Combine(_receiveDir, "video.mp4");
+        string docxPath = Path.Combine(_receiveDir, "spec.docx");
+        string previewPng = Path.Combine(_cacheDir, "preview.png");
+        File.WriteAllBytes(mp4Path, [0, 0, 0, 1]);
+        File.WriteAllBytes(docxPath, [0, 0, 0, 2]);
+        File.WriteAllBytes(previewPng, Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="));
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            harness.FileSafety.ShellPreviewWithKindResolver = path => path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)
+                ? new ShellPreviewResult(previewPng, ShellPreviewKind.Thumbnail)
+                : new ShellPreviewResult(previewPng, ShellPreviewKind.Icon);
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                harness.FileWatcher.RaiseArrived(mp4Path, 4, now);
+                harness.FileWatcher.RaiseArrived(docxPath, 4, now.AddMilliseconds(200));
+
+                await WaitUntilAsync(() =>
+                    coordinator.Session.Count == 2
+                    && coordinator.Session.Tracked.All(p => p.Item.Status == ShelfItemStatus.Ready));
+
+                var video = coordinator.Session.Tracked.Single(p => p.Item.FileName == "video.mp4");
+                var docx = coordinator.Session.Tracked.Single(p => p.Item.FileName == "spec.docx");
+
+                Assert.Equal(CardPreviewKind.Thumbnail, video.PreviewKind);
+                Assert.True(video.ShowFullBleedPreview);
+                Assert.True(video.ShowVideoPlayOverlay);
+                Assert.True(video.ShowTopLeftFormatTag);
+
+                Assert.Equal(CardPreviewKind.Icon, docx.PreviewKind);
+                Assert.True(docx.ShowIconPreview);
+                Assert.False(docx.ShowFullBleedPreview);
+                Assert.False(docx.ShowTopLeftFormatTag);
+            }
+        });
+    }
+
+    [Fact]
+    public void Copy_ImageAndNonImage_SetsJustCopiedAndAutoResetsAfterDuration()
+    {
+        string jpgPath = Path.Combine(_receiveDir, "copied.jpg");
+        string pdfPath = Path.Combine(_receiveDir, "copied.pdf");
+        File.WriteAllBytes(jpgPath, [1, 2, 3]);
+        File.WriteAllBytes(pdfPath, [4, 5, 6]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, _) = CreateCoordinator();
+            coordinator.JustCopiedFeedbackDuration = TimeSpan.FromMilliseconds(80);
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var added = coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(jpgPath, 3, DateTimeOffset.UtcNow, false),
+                    new PersistedShelfEntry(pdfPath, 3, DateTimeOffset.UtcNow.AddSeconds(1), false)
+                ], 4);
+
+                await coordinator.Copy(added[0]);
+                Assert.True(added[0].JustCopied);
+                await WaitUntilAsync(() => !added[0].JustCopied, timeoutMs: 2000);
+                Assert.False(added[0].JustCopied);
+
+                await coordinator.Copy(added[1]);
+                Assert.True(added[1].JustCopied);
+                await WaitUntilAsync(() => !added[1].JustCopied, timeoutMs: 2000);
+                Assert.False(added[1].JustCopied);
+            }
+        });
+    }
+
+    [Fact]
+    public void Start_SubscribesTrayContextMenuRequested_AndUnsubscribesOnDispose()
+    {
+        RunOnStaDispatcher(_ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            Assert.Equal(0, harness.Tray.ContextMenuSubscribers);
+
+            coordinator.Start();
+            Assert.Equal(1, harness.Tray.ContextMenuSubscribers);
+
+            coordinator.Dispose();
+            Assert.Equal(0, harness.Tray.ContextMenuSubscribers);
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
     public void PrepareDrag_MixedHeicAndNonImage_ReturnsCompatibleJpegAndOriginalPdf()
     {
         string heicPath = Path.Combine(_receiveDir, "shot.heic");
@@ -447,11 +544,19 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
 
     private sealed class FakeTray : ITrayService
     {
+        private EventHandler<(int ScreenX, int ScreenY)>? _contextMenuRequested;
+
         public event EventHandler? PrimaryClick { add { } remove { } }
         public event EventHandler? OpenFolderRequested { add { } remove { } }
         public event EventHandler? OpenSettingsRequested { add { } remove { } }
         public event EventHandler? ExitRequested { add { } remove { } }
+        public event EventHandler<(int ScreenX, int ScreenY)>? ContextMenuRequested
+        {
+            add { _contextMenuRequested += value; ContextMenuSubscribers++; }
+            remove { _contextMenuRequested -= value; ContextMenuSubscribers--; }
+        }
 
+        public int ContextMenuSubscribers { get; private set; }
         public int RefreshLabelsCalls { get; private set; }
         public string? LastTooltip { get; private set; }
         public List<(string Title, string Message)> Balloons { get; } = [];
@@ -508,6 +613,7 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
     private sealed class FakeFileSafety : IFileSafetyService
     {
         public string? ShellPreviewResult { get; set; }
+        public Func<string, ShellPreviewResult?>? ShellPreviewWithKindResolver { get; set; }
         public List<string> ShellPreviewRequestedPaths { get; } = [];
 
         public string? CaptureFileIdentity(string filePath) => "vol:" + Path.GetFileName(filePath);
@@ -516,6 +622,16 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
         {
             ShellPreviewRequestedPaths.Add(filePath);
             return Task.FromResult(ShellPreviewResult);
+        }
+
+        public Task<ShellPreviewResult?> TryExtractShellPreviewWithKindAsync(string filePath, string cacheRootDirectory, int maxPixelSize = 256, CancellationToken ct = default)
+        {
+            ShellPreviewRequestedPaths.Add(filePath);
+            if (ShellPreviewWithKindResolver != null)
+                return Task.FromResult(ShellPreviewWithKindResolver(filePath));
+            return Task.FromResult(string.IsNullOrWhiteSpace(ShellPreviewResult)
+                ? null
+                : new ShellPreviewResult(ShellPreviewResult, ShellPreviewKind.Icon));
         }
 
         public Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default) => Task.FromResult(true);

@@ -4,7 +4,7 @@
         xmlns:local="clr-namespace:LocalSendShelf.UI"
         Title="LocalSend Shelf" Width="420" Height="516" WindowStyle="None" ResizeMode="NoResize"
         ShowInTaskbar="False" ShowActivated="False" Topmost="True" WindowStartupLocation="Manual"
-        FontFamily="Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI" FontSize="12.5"
+        FontFamily="{DynamicResource UiFont}" FontSize="12"
         Foreground="{DynamicResource Ink}" Background="{DynamicResource Canvas}"
         UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display"
         MouseMove="OnPointerMove" MouseLeftButtonUp="OnPointerUp">
@@ -14,22 +14,22 @@
                 <ResourceDictionary Source="Fluent.xaml"/>
             </ResourceDictionary.MergedDictionaries>
 
-            <!-- Batch header row -->
+            <!-- Batch header row (12 + 4 = 16px outer alignment) -->
             <DataTemplate DataType="{x:Type local:ShelfBatchViewModel}">
                 <DockPanel Margin="4,10,4,6" LastChildFill="False">
                     <TextBlock VerticalAlignment="Center" Foreground="{DynamicResource Muted}"
                                FontSize="12" FontWeight="SemiBold" Text="{Binding Caption}"/>
 
-                    <!-- Drag all pill in LocalSend Teal -->
-                    <Border x:Name="DragAllPill" Margin="10,0,0,0" Padding="10,4.5" CornerRadius="10"
+                    <!-- Drag all pill in Teal -->
+                    <Border x:Name="DragAllPill" Margin="10,0,0,0" Padding="9,4" CornerRadius="8"
                             Background="{DynamicResource Tint}" BorderBrush="{DynamicResource TintBorder}"
                             BorderThickness="1" Cursor="Hand" ToolTip="{Binding DragAllTooltip}"
                             MouseLeftButtonDown="BeginDrag" VerticalAlignment="Center"
                             Visibility="{Binding CanDragAll, Converter={StaticResource VisibleIf}}">
                         <StackPanel Orientation="Horizontal">
-                            <Path Fill="{DynamicResource AccentLight}" VerticalAlignment="Center" Margin="0,0,6,0"
+                            <Path x:Name="DragAllGrip" Fill="{DynamicResource AccentLight}" VerticalAlignment="Center" Margin="0,0,6,0"
                                   Data="M0,0h2v2h-2Z M4,0h2v2h-2Z M0,4h2v2h-2Z M4,4h2v2h-2Z M0,8h2v2h-2Z M4,8h2v2h-2Z"/>
-                            <TextBlock x:Name="DragAllText" FontSize="11.5" FontWeight="SemiBold"
+                            <TextBlock x:Name="DragAllText" FontSize="11" FontWeight="SemiBold"
                                        Foreground="{DynamicResource AccentLight}" Text="{Binding DragLabel}"/>
                         </StackPanel>
                     </Border>
@@ -45,13 +45,14 @@
                         <Setter TargetName="DragAllPill" Property="Background" Value="{DynamicResource Accent}"/>
                         <Setter TargetName="DragAllPill" Property="BorderBrush" Value="{DynamicResource AccentHover}"/>
                         <Setter TargetName="DragAllText" Property="Foreground" Value="White"/>
+                        <Setter TargetName="DragAllGrip" Property="Fill" Value="White"/>
                     </Trigger>
                 </DataTemplate.Triggers>
             </DataTemplate>
 
-            <!-- Photo / generic file card matching LocalSend dark slate + teal hover border -->
+            <!-- Unified 176px file / photo card (124px preview + 52px metadata, CornerRadius 10) -->
             <DataTemplate DataType="{x:Type local:PhotoViewModel}">
-                <Border x:Name="Card" Height="162" Margin="4" CornerRadius="12"
+                <Border x:Name="Card" Height="176" Margin="4" CornerRadius="10"
                         Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}"
                         BorderThickness="1" Cursor="Hand" ClipToBounds="True" ToolTip="{Binding Hint}">
                     <Border.ContextMenu>
@@ -61,19 +62,20 @@
                             <MenuItem Header="{Binding MenuPinHeader}" Click="PinClick"/>
                             <MenuItem Header="{Binding MenuRevealHeader}" Click="RevealClick"/>
                             <MenuItem Header="{Binding MenuRemoveHeader}" Click="RemoveClick"/>
-                            <MenuItem Header="{Binding MenuRecycleHeader}" Click="RecycleClick"/>
+                            <Separator/>
+                            <MenuItem Header="{Binding MenuRecycleHeader}" Style="{StaticResource DangerMenuItem}" Click="RecycleClick"/>
                         </ContextMenu>
                     </Border.ContextMenu>
 
                     <Grid>
                         <Grid.RowDefinitions>
-                            <RowDefinition Height="100"/>
-                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="124"/>
+                            <RowDefinition Height="52"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Top preview (click to copy, hold & drag to drop!) -->
+                        <!-- Top preview (click to copy, hold & drag to drop) -->
                         <Border Grid.Row="0" Background="{DynamicResource SurfaceSubtle}"
-                                CornerRadius="11,11,0,0" ClipToBounds="True"
+                                CornerRadius="9,9,0,0" ClipToBounds="True"
                                 MouseLeftButtonDown="BeginCardInteraction">
                             <Grid>
                                 <!-- Image loading / error placeholder -->
@@ -82,46 +84,66 @@
                                            FontSize="11"
                                            Visibility="{Binding ShowPlaceholder, Converter={StaticResource VisibleIf}}"/>
 
-                                <!-- Image thumbnail preview (full-bleed UniformToFill) -->
-                                <Border CornerRadius="11,11,0,0" RenderOptions.BitmapScalingMode="Fant"
-                                        Visibility="{Binding ShowImagePreview, Converter={StaticResource VisibleIf}}">
+                                <!-- Full-bleed preview: photos AND true content thumbnails (video frame / PDF page) -->
+                                <Border CornerRadius="9,9,0,0" RenderOptions.BitmapScalingMode="Fant"
+                                        Visibility="{Binding ShowFullBleedPreview, Converter={StaticResource VisibleIf}}">
                                     <Border.Background>
                                         <ImageBrush ImageSource="{Binding Preview}" Stretch="UniformToFill"/>
                                     </Border.Background>
                                 </Border>
 
-                                <!-- Non-image Shell thumbnail / icon preview (centered Uniform, never cropped) -->
-                                <Image Source="{Binding Preview}" Stretch="Uniform" Margin="16,12"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center"
-                                       RenderOptions.BitmapScalingMode="HighQuality"
-                                       Visibility="{Binding ShowShellPreview, Converter={StaticResource VisibleIf}}"/>
-
-                                <!-- Non-image refined extension badge fallback -->
-                                <Border HorizontalAlignment="Center" VerticalAlignment="Center"
-                                        Padding="14,7" CornerRadius="10"
-                                        Background="{DynamicResource Tint}"
-                                        BorderBrush="{DynamicResource TintBorder}" BorderThickness="1"
-                                        Visibility="{Binding ShowFileBadge, Converter={StaticResource VisibleIf}}">
-                                    <TextBlock Text="{Binding ExtensionBadge}" FontSize="15" FontWeight="Bold"
-                                               Foreground="{DynamicResource AccentLight}"/>
+                                <!-- Centered 28x28 play overlay for video thumbnails -->
+                                <Border Width="28" Height="28" CornerRadius="14"
+                                        Background="{DynamicResource PlayOverlayBg}"
+                                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                                        IsHitTestVisible="False"
+                                        Visibility="{Binding ShowVideoPlayOverlay, Converter={StaticResource VisibleIf}}">
+                                    <TextBlock Text="&#xE768;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                               FontSize="11" Foreground="White" Margin="2,0,0,0"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                 </Border>
 
-                                <!-- Top-left subtle tags: HEIC / file extension + Pinned -->
+                                <!-- Non-image system Icon card on elevated neutral surface (48x48 icon + 10px extension) -->
+                                <Border Background="{DynamicResource SurfaceElevated}" CornerRadius="9,9,0,0"
+                                        Visibility="{Binding ShowIconPreview, Converter={StaticResource VisibleIf}}">
+                                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <Image Source="{Binding Preview}" Width="48" Height="48" Stretch="Uniform"
+                                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                                        <TextBlock Text="{Binding ExtensionBadge}" Margin="0,6,0,0"
+                                                   FontSize="10" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource Subtle}"
+                                                   HorizontalAlignment="Center"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Non-image fallback extension badge on elevated surface -->
+                                <Border Background="{DynamicResource SurfaceElevated}" CornerRadius="9,9,0,0"
+                                        Visibility="{Binding ShowFileBadge, Converter={StaticResource VisibleIf}}">
+                                    <Border HorizontalAlignment="Center" VerticalAlignment="Center"
+                                            Padding="12,6" CornerRadius="8"
+                                            Background="{DynamicResource TagBg}"
+                                            BorderBrush="{DynamicResource Line}" BorderThickness="1">
+                                        <TextBlock Text="{Binding ExtensionBadge}" FontSize="14" FontWeight="SemiBold"
+                                                   Foreground="{Binding ExtensionBadgeForeground}"/>
+                                    </Border>
+                                </Border>
+
+                                <!-- Top-left subtle tags: HEIC / Thumbnail format badge + Pinned signal -->
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Top"
                                             Margin="6" IsHitTestVisible="False">
                                     <Border Background="{DynamicResource TagBg}" CornerRadius="5" Padding="5,1.5" Margin="0,0,4,0"
                                             Visibility="{Binding ShowTopLeftFormatTag, Converter={StaticResource VisibleIf}}">
-                                        <TextBlock Text="{Binding TopLeftTagText}" FontSize="9.5" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource AccentLight}"/>
+                                        <TextBlock Text="{Binding TopLeftTagText}" FontSize="10" FontWeight="SemiBold"
+                                                   Foreground="{Binding TopLeftTagForeground}"/>
                                     </Border>
                                     <Border Background="{DynamicResource Accent}" CornerRadius="5" Padding="4,2"
                                             Visibility="{Binding Item.IsPinned, Converter={StaticResource VisibleIf}}">
                                         <TextBlock Text="&#xE718;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                                   FontSize="9.5" Foreground="White"/>
+                                                   FontSize="10" Foreground="White"/>
                                     </Border>
                                 </StackPanel>
 
-                                <!-- Top-right compact micro-actions shown only on hover (never covers preview center!) -->
+                                <!-- Top-right compact micro-actions shown only on hover -->
                                 <StackPanel x:Name="HoverTools" Orientation="Horizontal" HorizontalAlignment="Right"
                                             VerticalAlignment="Top" Margin="6" Visibility="Collapsed">
                                     <ToggleButton Style="{StaticResource CardMicroPin}" Content="&#xE718;" Click="PinClick"
@@ -132,19 +154,32 @@
                                     <Button Style="{StaticResource CardMicroDanger}" Content="&#xE74D;" Click="RecycleClick"
                                             ToolTip="{Binding RecycleTooltip}"/>
                                 </StackPanel>
+
+                                <!-- Bottom-right in-place "✓ Copied" feedback capsule -->
+                                <Border Background="{DynamicResource CopiedPillBg}" CornerRadius="6" Padding="7,3"
+                                        Margin="6" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                        IsHitTestVisible="False"
+                                        Visibility="{Binding JustCopied, Converter={StaticResource VisibleIf}}">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="&#xE73E;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                   FontSize="10" Foreground="White" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                        <TextBlock Text="{Binding CopiedBadgeText}" FontSize="11" FontWeight="SemiBold"
+                                                   Foreground="White" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Border>
                             </Grid>
                         </Border>
 
-                        <!-- Bottom clean metadata strip (filename + size·time + mini Copy button) -->
+                        <!-- Bottom clean metadata strip (filename + size·time + hover-only Copy pill) -->
                         <StackPanel Grid.Row="1" Margin="8,6,8,6" VerticalAlignment="Center"
                                     Background="Transparent" MouseLeftButtonDown="BeginCardInteraction">
                             <TextBlock Text="{Binding Item.FileName}" Foreground="{DynamicResource InkSecondary}"
                                        FontSize="11" TextTrimming="CharacterEllipsis"/>
-                            <DockPanel Margin="0,5,0,0">
-                                <Button DockPanel.Dock="Right" Style="{StaticResource CardMiniPill}"
+                            <DockPanel Margin="0,4,0,0" MinHeight="18">
+                                <Button x:Name="HoverCopyPill" DockPanel.Dock="Right" Style="{StaticResource CardMiniPill}"
                                         Content="{Binding CopyActionLabel}" Click="CopyClick"
-                                        ToolTip="{Binding CopyActionTooltip}"/>
-                                <TextBlock Text="{Binding MetaText}" Foreground="{DynamicResource Muted}"
+                                        ToolTip="{Binding CopyActionTooltip}" Visibility="Collapsed"/>
+                                <TextBlock Text="{Binding MetaText}" Foreground="{DynamicResource Subtle}"
                                            FontSize="10" TextTrimming="CharacterEllipsis"
                                            VerticalAlignment="Center" Margin="0,0,4,0"/>
                             </DockPanel>
@@ -156,7 +191,12 @@
                         <Setter TargetName="Card" Property="Background" Value="{DynamicResource SurfaceHover}"/>
                         <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource CardHoverBorder}"/>
                         <Setter TargetName="HoverTools" Property="Visibility" Value="Visible"/>
+                        <Setter TargetName="HoverCopyPill" Property="Visibility" Value="Visible"/>
                     </Trigger>
+                    <DataTrigger Binding="{Binding JustCopied}" Value="True">
+                        <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                        <Setter TargetName="Card" Property="BorderThickness" Value="2"/>
+                    </DataTrigger>
                 </DataTemplate.Triggers>
             </DataTemplate>
 
@@ -174,43 +214,43 @@
         </ResourceDictionary>
     </Window.Resources>
 
-    <Border x:Name="PanelRoot" Background="{DynamicResource Canvas}" BorderBrush="{DynamicResource WindowBorder}"
-            BorderThickness="1" CornerRadius="12">
-        <Grid>
+    <!-- Single-layer DWM rounded chrome: no inner CornerRadius or inner border -->
+    <Border x:Name="PanelRoot" Background="{DynamicResource Canvas}" BorderThickness="0" CornerRadius="0">
+        <Grid x:Name="ContentHost">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- Row 0: LocalSend-style Header -->
-            <StackPanel Grid.Row="0" Margin="14,12,12,8">
+            <!-- Row 0: Header aligned to 16px grid -->
+            <StackPanel Grid.Row="0" Margin="16,12,16,8">
                 <DockPanel>
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                         <ToggleButton x:Name="KeepOpen" Style="{StaticResource HeaderPinPill}" Content="&#xE718;"
-                                      FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
-                                      Width="28" Height="26" Padding="0" Click="KeepOpenClick" Margin="0,0,4,0"/>
+                                      FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"
+                                      Click="KeepOpenClick" Margin="0,0,2,0"/>
                         <Button x:Name="HeaderFolderButton" Style="{StaticResource HeaderPill}" Content="&#xE8B7;"
-                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
-                                Width="28" Height="26" Padding="0" Click="FolderClick" Margin="0,0,4,0"/>
+                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"
+                                Click="FolderClick" Margin="0,0,2,0"/>
                         <Button x:Name="HeaderSettingsButton" Style="{StaticResource HeaderPill}" Content="&#xE713;"
-                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
-                                Width="28" Height="26" Padding="0" Click="SettingsClick" Margin="0,0,4,0"/>
-                        <Button x:Name="HeaderHideButton" Style="{StaticResource HeaderPill}" Content="&#xE711;"
+                                FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"
+                                Click="SettingsClick" Margin="0,0,2,0"/>
+                        <Button x:Name="HeaderHideButton" Style="{StaticResource HeaderPill}" Content="&#xE70D;"
                                 FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11"
-                                Width="28" Height="26" Padding="0" Click="HideClick"/>
+                                Click="HideClick"/>
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <!-- LocalSend signature teal circle radar icon -->
-                        <Grid Width="20" Height="20" Margin="0,0,7,0" VerticalAlignment="Center">
+                        <!-- Teal radar logo centered strictly at (10, 10) -->
+                        <Grid Width="20" Height="20" Margin="0,0,8,0" VerticalAlignment="Center">
                             <Ellipse Fill="{DynamicResource Accent}"/>
                             <Path Stroke="White" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                                  Data="M 6,7.2 A 5.4,5.4 0 1 1 6,13.2"/>
+                                  Data="M 7,6 A 5,5 0 1 1 7,14"/>
                             <Ellipse Width="4" Height="4" Fill="White"/>
                         </Grid>
                         <TextBlock Text="LocalSend Shelf" Foreground="{DynamicResource Ink}"
-                                   FontSize="14.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                   FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
                         <Border CornerRadius="8" Background="{DynamicResource Tint}" Padding="6,1.5"
                                 Margin="7,1,0,0" VerticalAlignment="Center">
                             <TextBlock x:Name="CountLabel" Foreground="{DynamicResource AccentLight}"
@@ -224,8 +264,8 @@
                            TextTrimming="CharacterEllipsis"/>
             </StackPanel>
 
-            <!-- Row 1: Scrollable virtualized grid + Empty state + Teal Toast -->
-            <Grid Grid.Row="1" Margin="10,0,6,6">
+            <!-- Row 1: Scrollable virtualized grid (12 + 4 card margin = 16px) + Empty state + Dark Toast -->
+            <Grid Grid.Row="1" Margin="12,0,12,6">
                 <ItemsControl x:Name="Rows"
                               VirtualizingPanel.IsVirtualizing="True"
                               VirtualizingPanel.VirtualizationMode="Recycling"
@@ -234,7 +274,7 @@
                     <ItemsControl.Template>
                         <ControlTemplate TargetType="ItemsControl">
                             <ScrollViewer CanContentScroll="True" HorizontalScrollBarVisibility="Disabled"
-                                          VerticalScrollBarVisibility="Auto" Focusable="False" Padding="2,0,4,0">
+                                          VerticalScrollBarVisibility="Auto" Focusable="False" Padding="0">
                                 <ItemsPresenter/>
                             </ScrollViewer>
                         </ControlTemplate>
@@ -247,36 +287,46 @@
                 </ItemsControl>
 
                 <!-- Clean centered empty state -->
-                <StackPanel x:Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24,0">
+                <StackPanel x:Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20,0">
                     <Grid Width="48" Height="48" Margin="0,0,0,14" HorizontalAlignment="Center">
                         <Ellipse Fill="{DynamicResource Tint}"/>
-                        <TextBlock Text="&#xE91B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="22"
+                        <TextBlock Text="&#xE896;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="20"
                                    Foreground="{DynamicResource AccentLight}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Grid>
                     <TextBlock x:Name="EmptyTitle" Foreground="{DynamicResource InkSecondary}"
-                               FontSize="14.5" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,6"/>
+                               FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,6"/>
                     <TextBlock x:Name="EmptySubtext"
                                Foreground="{DynamicResource Subtle}" FontSize="12" TextAlignment="Center"
                                HorizontalAlignment="Center" TextWrapping="Wrap"/>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
                         <Button x:Name="FolderButton" Style="{StaticResource Primary}"
-                                Focusable="False" Click="FolderClick"/>
-                        <Button x:Name="ChangeFolderButton" Margin="8,0,0,0" Focusable="False" Click="SettingsClick"/>
+                                Focusable="False" Margin="0,0,8,0" Click="FolderClick"/>
+                        <Button x:Name="ChangeFolderButton" Focusable="False" Click="SettingsClick"/>
                     </StackPanel>
                 </StackPanel>
 
-                <!-- LocalSend Teal Toast banner -->
+                <!-- Dark elevated Toast banner with teal checkmark icon -->
                 <Border x:Name="Toast" Visibility="Collapsed" Background="{DynamicResource ToastBg}"
-                        CornerRadius="10" Padding="14,7" HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                        BorderBrush="{DynamicResource LineStrong}" BorderThickness="1"
+                        CornerRadius="10" Padding="12,7" HorizontalAlignment="Center" VerticalAlignment="Bottom"
                         Margin="0,0,0,10" IsHitTestVisible="False">
-                    <TextBlock x:Name="ToastText" Foreground="{DynamicResource ToastInk}"
-                               FontSize="12" FontWeight="Medium" TextWrapping="Wrap"/>
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="14" ShadowDepth="4" Direction="270" Opacity="0.45" Color="Black"/>
+                    </Border.Effect>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="&#xE73E;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                   FontSize="12" Foreground="{DynamicResource AccentLight}"
+                                   VerticalAlignment="Center" Margin="0,0,7,0"/>
+                        <TextBlock x:Name="ToastText" Foreground="{DynamicResource ToastInk}"
+                                   FontSize="12" FontWeight="Medium" MaxWidth="340"
+                                   TextAlignment="Center" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    </StackPanel>
                 </Border>
             </Grid>
 
-            <!-- Row 2: Clean footer -->
+            <!-- Row 2: Clean footer (no inner corner radius) -->
             <Border Grid.Row="2" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0"
-                    Padding="16,8,16,10" Background="{DynamicResource FooterBg}" CornerRadius="0,0,11,11">
+                    Padding="16,8,16,10" Background="{DynamicResource FooterBg}" CornerRadius="0">
                 <DockPanel>
                     <TextBlock x:Name="PolicyLabel" DockPanel.Dock="Right" Foreground="{DynamicResource Subtle}"
                                FontSize="11" VerticalAlignment="Center" Margin="10,0,0,0"/>

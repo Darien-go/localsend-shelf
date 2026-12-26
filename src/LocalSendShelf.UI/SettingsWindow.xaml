@@ -1,24 +1,38 @@
 <Window x:Class="LocalSendShelf.UI.SettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="LocalSend Shelf · 设置" Width="524" Height="700"
-        MinWidth="460" MinHeight="460" WindowStartupLocation="CenterScreen"
+        Title="LocalSend Shelf · 设置" Width="524" Height="740"
+        MinWidth="460" MinHeight="480" WindowStartupLocation="CenterScreen"
         ShowInTaskbar="True" Background="{DynamicResource Canvas}" Foreground="{DynamicResource Ink}"
-        FontFamily="Microsoft YaHei UI, Segoe UI Variable Text, Segoe UI" FontSize="13.5"
-        UseLayoutRounding="True" SnapsToDevicePixels="True" PreviewKeyDown="OnKeyPressed">
+        FontFamily="{DynamicResource UiFont}" FontSize="13"
+        UseLayoutRounding="True" SnapsToDevicePixels="True" TextOptions.TextFormattingMode="Display"
+        PreviewKeyDown="OnKeyPressed">
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <ResourceDictionary Source="Fluent.xaml"/>
             </ResourceDictionary.MergedDictionaries>
 
+            <Style x:Key="SectionEyebrow" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+                <Setter Property="Margin" Value="4,10,0,6"/>
+            </Style>
+
             <Style x:Key="Card" TargetType="Border">
                 <Setter Property="CornerRadius" Value="12"/>
                 <Setter Property="Background" Value="{DynamicResource Surface}"/>
                 <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
                 <Setter Property="BorderThickness" Value="1"/>
-                <Setter Property="Margin" Value="0,0,0,12"/>
+                <Setter Property="Margin" Value="0,0,0,6"/>
                 <Setter Property="Padding" Value="16,12"/>
+            </Style>
+
+            <Style x:Key="RowDivider" TargetType="Border">
+                <Setter Property="Height" Value="1"/>
+                <Setter Property="Background" Value="{DynamicResource Line}"/>
+                <Setter Property="Margin" Value="0,4"/>
             </Style>
 
             <Style x:Key="Detail" TargetType="TextBlock">
@@ -32,7 +46,7 @@
                 <Setter Property="Foreground" Value="{DynamicResource InkSecondary}"/>
                 <Setter Property="Background" Value="{DynamicResource Hover}"/>
                 <Setter Property="Padding" Value="4,6"/>
-                <Setter Property="Margin" Value="0,0,6,0"/>
+                <Setter Property="Margin" Value="3,0"/>
                 <Setter Property="FontSize" Value="12"/>
                 <Setter Property="Cursor" Value="Hand"/>
                 <Setter Property="Template">
@@ -45,10 +59,11 @@
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsMouseOver" Value="True">
                                     <Setter TargetName="Body" Property="Background" Value="{DynamicResource HoverStrong}"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
                                 </Trigger>
                                 <Trigger Property="IsChecked" Value="True">
                                     <Setter TargetName="Body" Property="Background" Value="{DynamicResource Accent}"/>
-                                    <Setter Property="Foreground" Value="White"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource OnAccent}"/>
                                     <Setter Property="FontWeight" Value="SemiBold"/>
                                 </Trigger>
                             </ControlTemplate.Triggers>
@@ -69,19 +84,20 @@
                         <Button x:Name="CancelButton" MinWidth="78" Click="CancelClick"/>
                         <Button x:Name="SaveButton" MinWidth="82" Margin="8,0,0,0" Style="{StaticResource Primary}" Click="SaveClick"/>
                     </StackPanel>
-                    <TextBlock x:Name="ErrorLabel" Foreground="{DynamicResource Danger}" FontSize="12"
+                    <TextBlock x:Name="ErrorLabel" Foreground="{DynamicResource Muted}" FontSize="12"
                                TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,8,0"/>
                 </DockPanel>
             </Border>
 
             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <StackPanel Margin="20,16,20,6">
-                    <!-- Receive directory -->
+                <StackPanel Margin="20,10,20,14">
+                    <!-- Section 1: Receive directory -->
+                    <TextBlock x:Name="DirectoryEyebrow" Style="{StaticResource SectionEyebrow}" Margin="4,4,0,6"/>
                     <Border Style="{StaticResource Card}" Padding="16,14">
                         <StackPanel>
                             <TextBlock x:Name="DirectorySectionTitle" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/>
                             <TextBlock x:Name="PathLabel" Margin="0,6,0,2" TextWrapping="Wrap"
-                                       Foreground="{DynamicResource AccentLight}" FontSize="12.5"/>
+                                       Foreground="{DynamicResource AccentLight}" FontSize="12"/>
                             <TextBlock x:Name="SourceLabel" Style="{StaticResource Detail}"/>
                             <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
                                 <Button x:Name="BrowseButton" Click="BrowseClick"/>
@@ -90,13 +106,17 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Popup, non-image files & auto-hide -->
-                    <Border Style="{StaticResource Card}">
+                    <!-- Section 2: Popup & auto-hide -->
+                    <TextBlock x:Name="PopupEyebrow" Style="{StaticResource SectionEyebrow}"/>
+                    <Border Style="{StaticResource Card}" Padding="16,6,16,12">
                         <StackPanel>
                             <CheckBox x:Name="PopupSwitch" Style="{StaticResource Switch}"/>
+                            <Border Style="{StaticResource RowDivider}"/>
                             <CheckBox x:Name="FullscreenSwitch" Style="{StaticResource Switch}"/>
+                            <Border Style="{StaticResource RowDivider}"/>
                             <CheckBox x:Name="IncludeNonImageSwitch" Style="{StaticResource Switch}"/>
-                            <DockPanel Margin="0,8,0,4">
+                            <Border Style="{StaticResource RowDivider}"/>
+                            <DockPanel Margin="0,8,0,2">
                                 <TextBlock x:Name="TimeoutLabel" VerticalAlignment="Center" Foreground="{DynamicResource Ink}"/>
                                 <TextBlock x:Name="TimeoutValueLabel" DockPanel.Dock="Right" Width="52" TextAlignment="Right"
                                            Foreground="{DynamicResource AccentLight}" FontWeight="SemiBold" VerticalAlignment="Center"/>
@@ -106,15 +126,17 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Startup & language -->
-                    <Border Style="{StaticResource Card}" Padding="16,8,16,12">
+                    <!-- Section 3: Startup & language -->
+                    <TextBlock x:Name="GeneralEyebrow" Style="{StaticResource SectionEyebrow}"/>
+                    <Border Style="{StaticResource Card}" Padding="16,6,16,12">
                         <StackPanel>
                             <CheckBox x:Name="StartupSwitch" Style="{StaticResource Switch}"/>
-                            <DockPanel Margin="0,6,0,0">
+                            <Border Style="{StaticResource RowDivider}"/>
+                            <DockPanel Margin="0,8,0,0">
                                 <TextBlock x:Name="LanguageLabel" VerticalAlignment="Center" Foreground="{DynamicResource Ink}"/>
                                 <ComboBox x:Name="LanguageComboBox" DockPanel.Dock="Right" Width="188"
                                           HorizontalAlignment="Right" VerticalAlignment="Center">
-                                    <ComboBoxItem Content="跟随系统 (Auto)" Tag="auto"/>
+                                    <ComboBoxItem x:Name="LanguageAutoItem" Content="跟随系统" Tag="auto"/>
                                     <ComboBoxItem Content="简体中文" Tag="zh-CN"/>
                                     <ComboBoxItem Content="English" Tag="en-US"/>
                                 </ComboBox>
@@ -122,21 +144,27 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Safe view-only auto-dismiss -->
-                    <Border Style="{StaticResource Card}" Padding="16,10,16,15">
+                    <!-- Section 4: Safe view-only auto-dismiss -->
+                    <TextBlock x:Name="DismissEyebrow" Style="{StaticResource SectionEyebrow}"/>
+                    <Border Style="{StaticResource Card}" Padding="16,8,16,15">
                         <StackPanel>
-                            <DockPanel>
-                                <Border DockPanel.Dock="Right" Background="{DynamicResource Tint}" CornerRadius="6"
-                                        Padding="7,2" VerticalAlignment="Center" Margin="8,0,0,0">
-                                    <TextBlock x:Name="DismissBadgeText" FontSize="10.5" FontWeight="SemiBold"
-                                               Foreground="{DynamicResource AccentLight}"/>
-                                </Border>
-                                <CheckBox x:Name="DismissSwitch" Style="{StaticResource Switch}" FontWeight="SemiBold"/>
-                            </DockPanel>
+                            <CheckBox x:Name="DismissSwitch" Style="{StaticResource Switch}">
+                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock x:Name="DismissSwitchTitle" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource Ink}" VerticalAlignment="Center"
+                                               TextWrapping="Wrap" Margin="0,0,8,0"/>
+                                    <Border Background="{DynamicResource Tint}" CornerRadius="6"
+                                            Padding="7,2" VerticalAlignment="Center">
+                                        <TextBlock x:Name="DismissBadgeText" FontSize="10" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource AccentLight}"/>
+                                    </Border>
+                                </WrapPanel>
+                            </CheckBox>
                             <TextBlock x:Name="DismissDetailText" Style="{StaticResource Detail}" Margin="0,2,0,0"/>
+                            <Border Style="{StaticResource RowDivider}" Margin="0,10,0,8"/>
                             <StackPanel IsEnabled="{Binding IsChecked, ElementName=DismissSwitch}">
-                                <TextBlock x:Name="DismissDurationHeading" Margin="0,10,0,7" FontSize="12" Foreground="{DynamicResource Muted}"/>
-                                <UniformGrid x:Name="DismissDurations" Columns="4">
+                                <TextBlock x:Name="DismissDurationHeading" Margin="0,0,0,7" FontSize="12" Foreground="{DynamicResource Muted}"/>
+                                <UniformGrid x:Name="DismissDurations" Columns="4" Margin="-3,0">
                                     <RadioButton x:Name="DismissOpt30" GroupName="DismissDuration" Style="{StaticResource Duration}" Tag="30"/>
                                     <RadioButton x:Name="DismissOpt120" GroupName="DismissDuration" Style="{StaticResource Duration}" Tag="120"/>
                                     <RadioButton x:Name="DismissOpt360" GroupName="DismissDuration" Style="{StaticResource Duration}" Tag="360"/>
@@ -146,21 +174,27 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- B-tier original file auto-recycle -->
-                    <Border Style="{StaticResource Card}" Padding="16,10,16,15">
+                    <!-- Section 5: B-tier original file auto-recycle -->
+                    <TextBlock x:Name="RecycleEyebrow" Style="{StaticResource SectionEyebrow}"/>
+                    <Border Style="{StaticResource Card}" Padding="16,8,16,15">
                         <StackPanel>
-                            <DockPanel>
-                                <Border DockPanel.Dock="Right" Background="{DynamicResource WarningTint}" CornerRadius="6"
-                                        Padding="7,2" VerticalAlignment="Center" Margin="8,0,0,0">
-                                    <TextBlock x:Name="RecycleBadgeText" FontSize="10.5" FontWeight="SemiBold"
-                                               Foreground="{DynamicResource Warning}"/>
-                                </Border>
-                                <CheckBox x:Name="RecycleSwitch" Style="{StaticResource Switch}" FontWeight="SemiBold" Click="RecycleClick"/>
-                            </DockPanel>
+                            <CheckBox x:Name="RecycleSwitch" Style="{StaticResource Switch}" Click="RecycleClick">
+                                <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock x:Name="RecycleSwitchTitle" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource Ink}" VerticalAlignment="Center"
+                                               TextWrapping="Wrap" Margin="0,0,8,0"/>
+                                    <Border Background="{DynamicResource WarningTint}" CornerRadius="6"
+                                            Padding="7,2" VerticalAlignment="Center">
+                                        <TextBlock x:Name="RecycleBadgeText" FontSize="10" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource Warning}"/>
+                                    </Border>
+                                </WrapPanel>
+                            </CheckBox>
                             <TextBlock x:Name="WarningText" Style="{StaticResource Detail}" Margin="0,2,0,0"/>
+                            <Border Style="{StaticResource RowDivider}" Margin="0,10,0,8"/>
                             <StackPanel IsEnabled="{Binding IsChecked, ElementName=RecycleSwitch}">
-                                <TextBlock x:Name="RecycleDurationHeading" Margin="0,10,0,7" FontSize="12" Foreground="{DynamicResource Muted}"/>
-                                <UniformGrid x:Name="Durations" Columns="4">
+                                <TextBlock x:Name="RecycleDurationHeading" Margin="0,0,0,7" FontSize="12" Foreground="{DynamicResource Muted}"/>
+                                <UniformGrid x:Name="Durations" Columns="4" Margin="-3,0">
                                     <RadioButton x:Name="RecycleOpt12" GroupName="RecycleDuration" Style="{StaticResource Duration}" Tag="12"/>
                                     <RadioButton x:Name="RecycleOpt24" GroupName="RecycleDuration" Style="{StaticResource Duration}" Tag="24"/>
                                     <RadioButton x:Name="RecycleOpt72" GroupName="RecycleDuration" Style="{StaticResource Duration}" Tag="72"/>
@@ -173,16 +207,19 @@
             </ScrollViewer>
         </DockPanel>
 
-        <!-- Two-step confirmation overlay for B-tier auto-recycle (scroll-protected for compact / high-DPI screens) -->
+        <!-- Two-step confirmation overlay for B-tier auto-recycle -->
         <Grid Background="#99000000" Visibility="Collapsed" x:Name="Confirmation"
               KeyboardNavigation.TabNavigation="Cycle">
             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                           Padding="16">
                 <Border Style="{StaticResource Card}" MaxWidth="424" Margin="0" Padding="24"
                         VerticalAlignment="Center" HorizontalAlignment="Center"
-                        Background="{DynamicResource SurfaceElevated}" BorderBrush="{DynamicResource LineStrong}">
+                        Background="{DynamicResource PopoverSurface}" BorderBrush="{DynamicResource LineStrong}">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="24" ShadowDepth="8" Direction="270" Opacity="0.55" Color="Black"/>
+                    </Border.Effect>
                     <StackPanel>
-                        <TextBlock x:Name="ConfirmTitleText" FontSize="17" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"
+                        <TextBlock x:Name="ConfirmTitleText" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"
                                    TextWrapping="Wrap"/>
                         <TextBlock x:Name="ConfirmLeadText"
                                    TextWrapping="Wrap" LineHeight="21"
@@ -194,7 +231,7 @@
                                 BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
                             <TextBlock x:Name="ConfirmPathText"
                                        FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
-                                       FontSize="12.5" FontWeight="Bold"
+                                       FontSize="12" FontWeight="Bold"
                                        Foreground="{DynamicResource AccentLight}"
                                        TextWrapping="Wrap"/>
                         </Border>
@@ -215,7 +252,14 @@
                         <TextBlock x:Name="ConfirmFooterNote" Style="{StaticResource Detail}"/>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
                             <Button x:Name="Decline" MinWidth="88" Click="DeclineClick"/>
-                            <Button x:Name="ConfirmEnableButton" Style="{StaticResource Primary}" Margin="8,0,0,0" MinWidth="96" Click="ConfirmClick"/>
+                            <Button x:Name="ConfirmEnableButton" Style="{StaticResource AmberAction}"
+                                    Margin="8,0,0,0" MinWidth="104" Click="ConfirmClick">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="&#xE7BA;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                               FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock x:Name="ConfirmEnableButtonText" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
                         </StackPanel>
                     </StackPanel>
                 </Border>
