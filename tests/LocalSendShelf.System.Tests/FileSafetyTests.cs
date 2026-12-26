@@ -1,5 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Models;
 using Xunit;
@@ -612,6 +614,152 @@ public sealed class FileSafetyTests
         // No stray .tmp files left behind in shell-icons cache folder.
         Assert.Empty(Directory.GetFiles(Path.Combine(cacheRoot, "shell-icons"), "*.tmp"));
     }
+
+    [Fact]
+    public async Task TryExtractShellPreviewWithKindAsync_DistinguishesThumbnailAndIconCachePaths()
+    {
+        using var dir = new TempDirectory();
+        string cacheRoot = dir.FilePath("cache");
+
+        // Invalid, missing, or canceled inputs return null cleanly.
+        Assert.Null(await _service.TryExtractShellPreviewWithKindAsync("", cacheRoot));
+        Assert.Null(await _service.TryExtractShellPreviewWithKindAsync(dir.FilePath("missing.bin"), cacheRoot));
+        Assert.Null(await _service.TryExtractShellPreviewWithKindAsync(
+            dir.CreateFile("canceled.bin"), cacheRoot, 128, new CancellationToken(true)));
+
+        // Verify deterministic cache filename suffixes for Thumbnail vs Icon.
+        string sampleFile = dir.CreateFile("report.localsendshelf_unknown_ext");
+        var info = new FileInfo(sampleFile);
+        string expectedThumbPath = FileSafetyService.BuildShellPreviewCachePath(
+            sampleFile, info.Length, info.LastWriteTimeUtc.Ticks, cacheRoot, 128, ShellPreviewKind.Thumbnail);
+        string expectedIconPath = FileSafetyService.BuildShellPreviewCachePath(
+            sampleFile, info.Length, info.LastWriteTimeUtc.Ticks, cacheRoot, 128, ShellPreviewKind.Icon);
+
+        Assert.EndsWith("_thumb.png", expectedThumbPath, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("_icon.png", expectedIconPath, StringComparison.OrdinalIgnoreCase);
+        Assert.NotEqual(expectedThumbPath, expectedIconPath);
+
+        // Unknown extension has no Shell thumbnail provider -> falls back to system icon (_icon.png).
+        ShellPreviewResult? iconResult = await _service.TryExtractShellPreviewWithKindAsync(sampleFile, cacheRoot, 128);
+        Assert.NotNull(iconResult);
+        Assert.Equal(ShellPreviewKind.Icon, iconResult.Kind);
+        Assert.Equal(expectedIconPath, iconResult.PreviewPath);
+        Assert.True(File.Exists(iconResult.PreviewPath));
+
+        // Legacy TryExtractShellPreviewAsync delegates and returns the exact same path.
+        string? legacyPath = await _service.TryExtractShellPreviewAsync(sampleFile, cacheRoot, 128);
+        Assert.Equal(iconResult.PreviewPath, legacyPath);
+
+        // Pre-populated _thumb.png cache hit returns ShellPreviewKind.Thumbnail.
+        string thumbFile = dir.CreateFile("pre_cached_video.mp4");
+        var thumbInfo = new FileInfo(thumbFile);
+        string preCachedThumbPath = FileSafetyService.BuildShellPreviewCachePath(
+            thumbFile, thumbInfo.Length, thumbInfo.LastWriteTimeUtc.Ticks, cacheRoot, 128, ShellPreviewKind.Thumbnail);
+        Directory.CreateDirectory(Path.GetDirectoryName(preCachedThumbPath)!);
+        File.WriteAllBytes(preCachedThumbPath, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+
+        ShellPreviewResult? cachedThumbResult = await _service.TryExtractShellPreviewWithKindAsync(thumbFile, cacheRoot, 128);
+        Assert.NotNull(cachedThumbResult);
+        Assert.Equal(ShellPreviewKind.Thumbnail, cachedThumbResult.Kind);
+        Assert.Equal(preCachedThumbPath, cachedThumbResult.PreviewPath);
+
+        // Real PNG file typically extracts a true Shell thumbnail (_thumb.png) or falls back cleanly to _icon.png.
+        string realPng = dir.FilePath("preview_source.png");
+        var sampleBitmap = BitmapSource.Create(
+            32, 32, 96, 96, PixelFormats.Bgra32, null, Enumerable.Repeat((byte)0xCC, 32 * 32 * 4).ToArray(), 32 * 4);
+        using (var fs = File.Create(realPng))
+        {
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(sampleBitmap));
+            encoder.Save(fs);
+        }
+
+        ShellPreviewResult? pngResult = await _service.TryExtractShellPreviewWithKindAsync(realPng, cacheRoot, 128);
+        Assert.NotNull(pngResult);
+        Assert.True(File.Exists(pngResult.PreviewPath));
+        string expectedSuffix = pngResult.Kind == ShellPreviewKind.Thumbnail ? "_thumb.png" : "_icon.png";
+        Assert.EndsWith(expectedSuffix, pngResult.PreviewPath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void CreateBitmapSourceFrom32bppDib_PreservesAlphaAndFallsBackToBgr32WhenAllAlphaZero()
+    {
+        // Case 1: 2x2 BGRA buffer containing transparent (A=0), semi-transparent (A=128), and opaque (A=255) pixels.
+        byte[] alphaPixels =
+        [
+            0, 0, 0, 0,          // (0,0) fully transparent
+            255, 128, 64, 128,   // (1,0) semi-transparent
+            10, 20, 30, 255,     // (0,1) opaque
+            0, 0, 0, 0           // (1,1) fully transparent
+        ];
+
+        BitmapSource bgra = FileSafetyService.CreateBitmapSourceFrom32bppDib(2, 2, alphaPixels);
+        Assert.True(bgra.IsFrozen);
+        Assert.Equal(PixelFormats.Bgra32, bgra.Format);
+        Assert.Equal(2, bgra.PixelWidth);
+        Assert.Equal(2, bgra.PixelHeight);
+
+        byte[] readBackAlpha = new byte[alphaPixels.Length];
+        bgra.CopyPixels(readBackAlpha, 2 * 4, 0);
+        Assert.Equal(alphaPixels, readBackAlpha);
+
+        // Case 2: 2x2 32bpp DIB where all alpha bytes are 0 -> safely falls back to opaque Bgr32.
+        byte[] zeroAlphaPixels =
+        [
+            11, 22, 33, 0,
+            44, 55, 66, 0,
+            77, 88, 99, 0,
+            100, 110, 120, 0
+        ];
+
+        BitmapSource bgr = FileSafetyService.CreateBitmapSourceFrom32bppDib(2, 2, zeroAlphaPixels);
+        Assert.True(bgr.IsFrozen);
+        Assert.Equal(PixelFormats.Bgr32, bgr.Format);
+        Assert.Equal(2, bgr.PixelWidth);
+        Assert.Equal(2, bgr.PixelHeight);
+
+        byte[] readBackBgr = new byte[zeroAlphaPixels.Length];
+        bgr.CopyPixels(readBackBgr, 2 * 4, 0);
+        Assert.Equal(11, readBackBgr[0]);
+        Assert.Equal(22, readBackBgr[1]);
+        Assert.Equal(33, readBackBgr[2]);
+        Assert.Equal(100, readBackBgr[12]);
+        Assert.Equal(110, readBackBgr[13]);
+        Assert.Equal(120, readBackBgr[14]);
+    }
+
+    [Fact]
+    public void ConvertHBitmapToBitmapSource_Preserves32bppAlphaFromRealHBitmap()
+    {
+        using var drawingBitmap = new global::System.Drawing.Bitmap(4, 4, global::System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        drawingBitmap.SetPixel(0, 0, global::System.Drawing.Color.FromArgb(0, 0, 0, 0));
+        drawingBitmap.SetPixel(1, 0, global::System.Drawing.Color.FromArgb(160, 40, 120, 220));
+        drawingBitmap.SetPixel(2, 0, global::System.Drawing.Color.FromArgb(255, 255, 255, 255));
+
+        nint hBitmap = drawingBitmap.GetHbitmap(global::System.Drawing.Color.FromArgb(0, 0, 0, 0));
+        try
+        {
+            BitmapSource converted = FileSafetyService.ConvertHBitmapToBitmapSource(hBitmap);
+            Assert.True(converted.IsFrozen);
+            Assert.Equal(PixelFormats.Bgra32, converted.Format);
+            Assert.Equal(4, converted.PixelWidth);
+            Assert.Equal(4, converted.PixelHeight);
+
+            byte[] pixels = new byte[4 * 4 * 4];
+            converted.CopyPixels(pixels, 4 * 4, 0);
+            Assert.Equal(0, pixels[3]);   // (0,0) alpha stays transparent
+            Assert.Equal(160, pixels[7]); // (1,0) alpha preserved
+            Assert.Equal(255, pixels[11]); // (2,0) opaque alpha preserved
+        }
+        finally
+        {
+            DeleteObject(hBitmap);
+        }
+    }
+
+    [DllImport("gdi32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteObject(nint hObject);
 
     private sealed class ShellItem(string path) : FileSafetyService.IShellItem
     {

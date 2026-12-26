@@ -460,6 +460,114 @@ public sealed class WindowsIntegrationTests
         });
     }
 
+    [Fact]
+    public void BuildWindowChromePolishAttributes_AppliesExpectedDwmAttributesWithoutBackdrop()
+    {
+        const uint borderColor = 0x00403A36;
+        const uint captionColor = 0x00241D1A;
+
+        // Main shelf: dark mode + round corners + border only (no caption color, no ineffective Acrylic backdrop 38).
+        var mainShelfAttrs = WindowIntegrationService.BuildWindowChromePolishAttributes(
+            isMainShelf: true, borderColorRef: borderColor, captionColorRef: captionColor);
+        Assert.Equal([(20, 1u), (33, 2u), (34, borderColor)], mainShelfAttrs);
+        Assert.DoesNotContain(mainShelfAttrs, a => a.Attribute == 35);
+        Assert.DoesNotContain(mainShelfAttrs, a => a.Attribute == 38);
+
+        // Secondary window (e.g. SettingsWindow): dark mode + round corners + border + caption color, no backdrop 38.
+        var settingsAttrs = WindowIntegrationService.BuildWindowChromePolishAttributes(
+            isMainShelf: false, borderColorRef: borderColor, captionColorRef: captionColor);
+        Assert.Equal([(20, 1u), (33, 2u), (34, borderColor), (35, captionColor)], settingsAttrs);
+        Assert.DoesNotContain(settingsAttrs, a => a.Attribute == 38);
+
+        // Zero color refs omit optional border/caption attributes.
+        var minimalAttrs = WindowIntegrationService.BuildWindowChromePolishAttributes(
+            isMainShelf: false, borderColorRef: 0, captionColorRef: 0);
+        Assert.Equal([(20, 1u), (33, 2u)], minimalAttrs);
+    }
+
+    [Fact]
+    public Task ApplyWindowChromePolish_ExecutesSafelyOnZeroAndRealHwnd() => RunStaAsync(() =>
+    {
+        IWindowIntegrationService service = new WindowIntegrationService();
+        service.ApplyWindowChromePolish(0, isMainShelf: true, borderColorRef: 0x00403A36, captionColorRef: 0x00241D1A);
+
+        using var source = new HwndSource(new HwndSourceParameters("LocalSendShelf-ChromePolishTest")
+        {
+            WindowStyle = unchecked((int)0x80000000),
+            Width = 120,
+            Height = 120
+        });
+
+        service.ApplyWindowChromePolish(source.Handle, isMainShelf: true, borderColorRef: 0x00403A36, captionColorRef: 0x00241D1A);
+        service.ApplyWindowChromePolish(source.Handle, isMainShelf: false, borderColorRef: 0x00403A36, captionColorRef: 0x00241D1A);
+        service.ApplyWindowChromePolish(source.Handle, isMainShelf: false, borderColorRef: 0, captionColorRef: 0);
+    });
+
+    [Fact]
+    public Task TrayService_LoadsEmbeddedMultiSizeIcon_AppliesDarkMenu_AndDelegatesContextMenuRequested() => RunStaAsync(() =>
+    {
+        // Multi-size embedded ICO loads cleanly across DPI-scaled sizes.
+        int[] expectedSizes = [16, 20, 24, 32, 48];
+        foreach (int px in expectedSizes)
+        {
+            Assert.True(TrayService.TryLoadEmbeddedTrayIcon(new global::System.Drawing.Size(px, px), out var loaded));
+            Assert.NotNull(loaded);
+            using (loaded)
+            {
+                Assert.NotEqual(nint.Zero, loaded.Handle);
+                Assert.Equal(px, loaded.Width);
+                Assert.Equal(px, loaded.Height);
+            }
+        }
+
+        using var tray = new TrayService();
+        tray.Initialize();
+
+        Assert.NotNull(tray.CurrentIcon);
+        Assert.NotEqual(nint.Zero, tray.CurrentIcon.Handle);
+        Assert.True(tray.CurrentIcon.Width > 0 && tray.CurrentIcon.Height > 0);
+
+        // Without external subscribers, WinForms dark fallback menu is attached and styled.
+        Assert.True(tray.IsNativeContextMenuAttached);
+        Assert.NotNull(tray.NativeContextMenu);
+        Assert.False(tray.NativeContextMenu.ShowImageMargin);
+        Assert.IsType<TrayService.DarkTrayRenderer>(tray.NativeContextMenu.Renderer);
+        Assert.Equal(global::System.Drawing.Color.FromArgb(0xFF, 0x2B, 0x30, 0x3B), tray.NativeContextMenu.BackColor);
+        Assert.Equal(global::System.Drawing.Color.FromArgb(0xFF, 0xE5, 0xE7, 0xEB), tray.NativeContextMenu.ForeColor);
+
+        var colorTable = new TrayService.DarkTrayColorTable();
+        Assert.Equal(global::System.Drawing.Color.FromArgb(0xFF, 0x2B, 0x30, 0x3B), colorTable.ToolStripDropDownBackground);
+        Assert.Equal(global::System.Drawing.Color.FromArgb(0xFF, 0x2E, 0x34, 0x40), colorTable.MenuItemSelected);
+        Assert.Equal(global::System.Drawing.Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF), colorTable.MenuBorder);
+        Assert.False(tray.HandleRightClick(100, 200));
+
+        // Subscribing to ContextMenuRequested suppresses WinForms menu and forwards coordinates.
+        (int X, int Y)? captured = null;
+        EventHandler<(int ScreenX, int ScreenY)> handler = (_, pt) => captured = pt;
+        tray.ContextMenuRequested += handler;
+
+        Assert.False(tray.IsNativeContextMenuAttached);
+        Assert.True(tray.HandleRightClick(1640, 1020));
+        Assert.Equal((1640, 1020), captured);
+
+        // Unsubscribing re-attaches the dark WinForms fallback menu.
+        tray.ContextMenuRequested -= handler;
+        Assert.True(tray.IsNativeContextMenuAttached);
+        Assert.False(tray.HandleRightClick(100, 200));
+
+        // Pre-Initialize subscription also keeps native menu detached upon Initialize().
+        using var preSubscribedTray = new TrayService();
+        (int X, int Y)? preCaptured = null;
+        preSubscribedTray.ContextMenuRequested += (_, pt) => preCaptured = pt;
+        preSubscribedTray.Initialize();
+        Assert.False(preSubscribedTray.IsNativeContextMenuAttached);
+        Assert.True(preSubscribedTray.HandleRightClick(888, 999));
+        Assert.Equal((888, 999), preCaptured);
+
+        // Safe DWM rounded corner call on zero handle.
+        TrayService.ApplyDarkRoundedMenuChrome(0);
+    });
+
     private static Task RunStaAsync(Action action)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

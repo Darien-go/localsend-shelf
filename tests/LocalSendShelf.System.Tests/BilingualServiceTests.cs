@@ -74,18 +74,18 @@ public sealed class BilingualServiceTests
                 tray.Initialize();
 
                 Assert.Equal(
-                    ["显示 / 隐藏面板", "打开接收文件夹", "设置...", "退出"],
+                    ["显示 / 隐藏面板", "打开接收文件夹", "设置…", "退出"],
                     tray.GetMenuItemTexts());
 
                 UiStrings.SetLanguage(UiStrings.EnUs);
                 Assert.Equal(
-                    ["Show / Hide Shelf", "Open Receive Folder", "Settings...", "Exit"],
+                    ["Show / Hide Shelf", "Open Receive Folder", "Settings…", "Exit"],
                     tray.GetMenuItemTexts());
 
                 UiStrings.SetLanguage(UiStrings.ZhCn);
                 tray.RefreshLabels();
                 Assert.Equal(
-                    ["显示 / 隐藏面板", "打开接收文件夹", "设置...", "退出"],
+                    ["显示 / 隐藏面板", "打开接收文件夹", "设置…", "退出"],
                     tray.GetMenuItemTexts());
 
                 completion.SetResult();
