@@ -88,7 +88,7 @@ dotnet build LocalSendShelf.sln -c Release
 dotnet test LocalSendShelf.sln -c Release --no-build
 
 # Package both lightweight & portable ZIPs + clean no-BOM SHA256SUMS.txt
-.\scripts\publish-portable.ps1 -Version 0.5.0 -All
+.\scripts\publish-portable.ps1 -Version 1.0.0 -All
 ```
 
 ---

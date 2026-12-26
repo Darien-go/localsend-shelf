@@ -135,7 +135,7 @@ dotnet build LocalSendShelf.sln -c Release
 dotnet test LocalSendShelf.sln -c Release --no-build
 
 # 一键打包轻量版 + 便携版 ZIP 与无 BOM SHA256SUMS.txt
-.\scripts\publish-portable.ps1 -Version 0.5.0 -All
+.\scripts\publish-portable.ps1 -Version 1.0.0 -All
 ```
 
 ---
