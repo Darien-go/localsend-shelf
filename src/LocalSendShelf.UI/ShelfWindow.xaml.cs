@@ -14,6 +14,8 @@ namespace LocalSendShelf.UI;
 public partial class ShelfWindow : Window
 {
     internal const long OutsideClickGraceMs = 500;
+    internal const double DefaultHeight = 516;
+    internal const double EmptyHeight = 340;
     private const int VkLButton = 0x01;
     private const int VkRButton = 0x02;
 
@@ -27,17 +29,23 @@ public partial class ShelfWindow : Window
     private long _presentedTick;
     private bool _menuOpen, _dragging, _pressed;
     private bool _repositioning, _repositionScheduled;
+    private bool _collapsing, _closing;
+    private int _collapseGeneration;
     private int _operations;
     private Point _origin;
     private PhotoViewModel[]? _candidate;
     private bool _allowClickToCopy;
+    private bool _hasDirectory = true;
+
     internal bool IsPinned => KeepOpen.IsChecked == true;
+    internal bool IsEffectivelyVisible => IsVisible && !_collapsing;
 
     internal ShelfWindow(ShelfShellCoordinator shell, IWindowIntegrationService integration, IEnumerable rows)
     {
         _shell = shell;
         _integration = integration;
         InitializeComponent();
+        WindowTheme.ApplyLanguageFont(this);
         ApplyLocalization();
         Rows.ItemsSource = rows;
         _toastTimer.Tick += (_, _) =>
@@ -46,11 +54,18 @@ public partial class ShelfWindow : Window
             _toastTimer.Stop();
         };
         _idle.Tick += CheckIdle;
+        Closing += (_, _) =>
+        {
+            _closing = true;
+            _collapseGeneration++;
+            _collapsing = false;
+        };
         Closed += (_, _) => { _idle.Stop(); _toastTimer.Stop(); };
     }
 
     internal void ApplyLocalization()
     {
+        WindowTheme.ApplyLanguageFont(this);
         KeepOpen.ToolTip = UiStrings.T("钉住面板，防止自动收起", "Pin shelf to keep open");
         HeaderFolderButton.ToolTip = UiStrings.T("打开 LocalSend 接收文件夹", "Open LocalSend receive folder");
         HeaderSettingsButton.ToolTip = UiStrings.T("偏好设置", "Settings");
@@ -59,7 +74,26 @@ public partial class ShelfWindow : Window
             "单击复制 (Ctrl+V) · 按住直接拖进微信/网页/文档",
             "Click to copy (Ctrl+V) · Drag directly into apps");
         FolderButton.Content = UiStrings.T("打开接收文件夹", "Open receive folder");
-        ChangeFolderButton.Content = UiStrings.T("更改目录", "Change folder");
+        UpdateEmptyButtons(_hasDirectory);
+    }
+
+    private void UpdateEmptyButtons(bool hasDirectory)
+    {
+        _hasDirectory = hasDirectory;
+        if (hasDirectory)
+        {
+            FolderButton.Visibility = Visibility.Visible;
+            FolderButton.IsEnabled = true;
+            ChangeFolderButton.Content = UiStrings.T("更改目录", "Change folder");
+            ChangeFolderButton.Style = (Style)FindResource("Action");
+        }
+        else
+        {
+            FolderButton.Visibility = Visibility.Collapsed;
+            FolderButton.IsEnabled = false;
+            ChangeFolderButton.Content = UiStrings.T("选择接收文件夹", "Choose folder");
+            ChangeFolderButton.Style = (Style)FindResource("Primary");
+        }
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -67,7 +101,7 @@ public partial class ShelfWindow : Window
         base.OnSourceInitialized(e);
         _handle = new WindowInteropHelper(this).Handle;
         _integration.ConfigureShelfWindow(_handle);
-        WindowTheme.Attach(this, _integration);
+        WindowTheme.Attach(this, _integration, isMainShelf: true);
     }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
@@ -83,20 +117,52 @@ public partial class ShelfWindow : Window
         long now = Environment.TickCount64;
         _lastActive = now;
         _presentedTick = now;
-        if (IsVisible) return;
+
+        // Cancel any in-flight fade-out animation so re-opening feels immediate.
+        if (_collapsing)
+        {
+            _collapseGeneration++;
+            _collapsing = false;
+            ContentHost.BeginAnimation(OpacityProperty, null);
+        }
+        else if (IsVisible)
+        {
+            return;
+        }
+
         if (_handle == 0)
             _handle = new WindowInteropHelper(this).EnsureHandle();
-        (Left, Top) = _integration.ComputeBottomRightAnchor(_handle, Width, Height);
-        Show();
+
+        if (!IsVisible)
+        {
+            (Left, Top) = _integration.ComputeBottomRightAnchor(_handle, Width, Height);
+            Show();
+        }
         RepositionAndShowNoActivate();
         ScheduleRepositionAfterLayout();
+
         if (SystemParameters.ClientAreaAnimation)
         {
-            var offset = new TranslateTransform();
-            PanelRoot.RenderTransform = offset;
-            offset.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(12, 0,
-                TimeSpan.FromMilliseconds(160)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            ContentHost.BeginAnimation(OpacityProperty, null);
+            var offset = new TranslateTransform(0, 8);
+            ContentHost.RenderTransform = offset;
+            ContentHost.Opacity = 0;
+
+            ContentHost.BeginAnimation(OpacityProperty,
+                new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)));
+            offset.BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(180))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                });
         }
+        else
+        {
+            ContentHost.BeginAnimation(OpacityProperty, null);
+            ContentHost.Opacity = 1;
+            ContentHost.RenderTransform = Transform.Identity;
+        }
+
         ConsumeMouseEdgeState();
         if (!IsPinned)
             _idle.Start();
@@ -125,23 +191,58 @@ public partial class ShelfWindow : Window
         _ = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
         {
             _repositionScheduled = false;
-            if (IsVisible && _handle != 0)
+            if (IsVisible && !_collapsing && _handle != 0)
                 RepositionAndShowNoActivate();
         }));
     }
 
-    internal void Collapse()
+    internal void Collapse(bool immediate = false)
     {
         if (!IsVisible) return;
         _idle.Stop();
         _toastTimer.Stop();
         Toast.Visibility = Visibility.Collapsed;
         CancelCandidate();
-        _integration.HideWindow(_handle);
-        Hide();
+
+        if (immediate || _closing || !SystemParameters.ClientAreaAnimation)
+        {
+            _collapseGeneration++;
+            _collapsing = false;
+            FinishHideImmediate();
+            return;
+        }
+
+        if (_collapsing) return;
+
+        _collapsing = true;
+        int generation = ++_collapseGeneration;
+
+        var fadeOut = new DoubleAnimation(ContentHost.Opacity, 0, TimeSpan.FromMilliseconds(90))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        fadeOut.Completed += (_, _) =>
+        {
+            if (generation != _collapseGeneration)
+                return;
+            _collapsing = false;
+            FinishHideImmediate();
+        };
+        ContentHost.BeginAnimation(OpacityProperty, fadeOut);
     }
 
-    internal void Refresh(int count, string? directory, int timeoutSeconds, string policySummary)
+    private void FinishHideImmediate()
+    {
+        ContentHost.BeginAnimation(OpacityProperty, null);
+        ContentHost.Opacity = 1;
+        ContentHost.RenderTransform = Transform.Identity;
+        if (_handle != 0)
+            _integration.HideWindow(_handle);
+        if (IsVisible)
+            Hide();
+    }
+
+    internal void Refresh(int count, string? directory, int timeoutSeconds, string policySummary, string policyTooltip)
     {
         _timeoutSeconds = timeoutSeconds;
         CountLabel.Text = count.ToString();
@@ -150,15 +251,27 @@ public partial class ShelfWindow : Window
             ? UiStrings.T("尚未设置接收目录", "No receive folder set")
             : UiStrings.T("暂无新文件", "No files yet");
         EmptySubtext.Text = directory == null
-            ? UiStrings.T("点击设置选择你的 LocalSend 接收文件夹", "Open Settings to choose your LocalSend receive folder")
+            ? UiStrings.T("点击下方按钮选择你的 LocalSend 接收文件夹", "Choose your LocalSend receive folder below")
             : UiStrings.T("用手机 LocalSend 传张照片或文件试试吧", "Send a photo or file from LocalSend to see it here");
         PathLabel.Text = directory == null
             ? UiStrings.T("未监听目录", "Not watching")
             : UiStrings.T($"监听：{directory}", $"Watching: {directory}");
         PathLabel.ToolTip = directory;
         PolicyLabel.Text = policySummary;
-        FolderButton.IsEnabled = directory != null;
+        PolicyLabel.ToolTip = policyTooltip;
         HeaderFolderButton.IsEnabled = directory != null;
+        UpdateEmptyButtons(directory != null);
+
+        double targetHeight = count == 0 ? EmptyHeight : DefaultHeight;
+        if (Math.Abs(Height - targetHeight) > 0.5)
+        {
+            Height = targetHeight;
+            if (IsEffectivelyVisible && _handle != 0)
+            {
+                RepositionAndShowNoActivate();
+                ScheduleRepositionAfterLayout();
+            }
+        }
     }
 
     internal void Notify(string message)
@@ -264,6 +377,7 @@ public partial class ShelfWindow : Window
             _idle.Start();
         }
     }
+
     private void HideClick(object sender, RoutedEventArgs e) => Collapse();
     private void SettingsClick(object sender, RoutedEventArgs e) => _shell.OpenSettingsDialog();
     private void FolderClick(object sender, RoutedEventArgs e) => _shell.OpenReceiveFolder();
@@ -344,7 +458,7 @@ public partial class ShelfWindow : Window
             if (await Task.WhenAny(task, Task.Delay(180)) != task)
                 Notify(UiStrings.T("正在准备文件，请保持按住…", "Preparing files — keep holding…"));
             var (paths, missingCount, failedCount) = await task;
-            if (!IsVisible) return;
+            if (!IsEffectivelyVisible) return;
             string issue = (missingCount, failedCount) switch
             {
                 (0, 0) => "",

@@ -1,7 +1,12 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using LocalSendShelf.Core.Abstractions;
@@ -113,9 +118,12 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private volatile AppSettings _settings = new();
     private ShelfWindow? _shelf;
     private SettingsWindow? _dialog;
+    private Window? _trayMenuHost;
+    private ContextMenu? _trayContextMenu;
     private string? _directory;
     private volatile bool _disposed;
 
+    internal TimeSpan JustCopiedFeedbackDuration { get; set; } = TimeSpan.FromMilliseconds(1200);
     internal ShelfSession Session => _session;
     internal void SaveSettings(AppSettings next, string path) => Save(next, path);
 
@@ -135,6 +143,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         _trayService.OpenFolderRequested += OpenFolder;
         _trayService.OpenSettingsRequested += OpenSettings;
         _trayService.ExitRequested += Exit;
+        _trayService.ContextMenuRequested += OnTrayContextMenuRequested;
         _trayService.Initialize();
         _fileWatcher.ImageArrived += OnArrived;
         _fileWatcher.SetIncludeNonImageFiles(_settings.IncludeNonImageFiles);
@@ -374,20 +383,23 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     private void Refresh()
     {
         bool recycleActive = IsAutoRecycleActive(_settings);
-        string policy = (_settings.EnableAutoDismissFromShelf, recycleActive) switch
+        string policyShort = recycleActive
+            ? UiStrings.T("🛡 定时回收", "🛡 Auto-recycle")
+            : UiStrings.T("🛡 原文件保留", "🛡 Files kept");
+        string policyTooltip = (_settings.EnableAutoDismissFromShelf, recycleActive) switch
         {
             (true, true) => UiStrings.T(
-                $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}移出 · {_settings.AutoRecycleAfterHours}小时回收",
-                $"Hide {FormatMinutes(_settings.AutoDismissAfterMinutes)} · Recycle {_settings.AutoRecycleAfterHours}h"),
+                $"{FormatMinutes(_settings.AutoDismissAfterMinutes)} 后从面板移出 · {_settings.AutoRecycleAfterHours} 小时后原文件移入回收站",
+                $"Hide after {FormatMinutes(_settings.AutoDismissAfterMinutes)} · Recycle originals after {_settings.AutoRecycleAfterHours}h"),
             (true, false) => UiStrings.T(
-                $"{FormatMinutes(_settings.AutoDismissAfterMinutes)}后仅移出显示 · 原文件保留",
-                $"Hide {FormatMinutes(_settings.AutoDismissAfterMinutes)} · Files kept"),
+                $"{FormatMinutes(_settings.AutoDismissAfterMinutes)} 后仅从面板移出 · 电脑原文件安全保留",
+                $"Hide after {FormatMinutes(_settings.AutoDismissAfterMinutes)} · Original files kept safely"),
             (false, true) => UiStrings.T(
-                $"原文件将在{_settings.AutoRecycleAfterHours}小时后移入回收站",
-                $"Auto-recycle in {_settings.AutoRecycleAfterHours}h"),
-            (false, false) => UiStrings.T("原文件安全保留", "Files kept safely")
+                $"原文件将在 {_settings.AutoRecycleAfterHours} 小时后移入 Windows 回收站",
+                $"Original files auto-recycle after {_settings.AutoRecycleAfterHours}h"),
+            (false, false) => UiStrings.T("原文件安全保留在接收文件夹", "Original files kept safely in receive folder")
         };
-        _shelf?.Refresh(_session.Count, _directory, Math.Clamp(_settings.AutoHideSeconds, 3, 60), policy);
+        _shelf?.Refresh(_session.Count, _directory, Math.Clamp(_settings.AutoHideSeconds, 3, 60), policyShort, policyTooltip);
 
         bool allImages = _session.Count == 0 || _session.Tracked.All(p => p.Item.IsImage);
         string countText = allImages
@@ -400,15 +412,17 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
     private static string FormatMinutes(int minutes) => minutes switch
     {
-        < 60 => UiStrings.T($"{minutes}分钟", $"{minutes}m"),
-        var m when m % 60 == 0 => UiStrings.T($"{m / 60}小时", $"{m / 60}h"),
-        _ => UiStrings.T($"{minutes}分钟", $"{minutes}m")
+        < 60 => UiStrings.T($"{minutes} 分钟", $"{minutes}m"),
+        var m when m % 60 == 0 => UiStrings.T($"{m / 60} 小时", $"{m / 60}h"),
+        _ => UiStrings.T($"{minutes} 分钟", $"{minutes}m")
     };
 
     private void Toggle(object? sender, EventArgs e) => Post(ToggleShelfVisibility);
     private void OpenSettings(object? sender, EventArgs e) => Post(OpenSettingsDialog);
     private void OpenFolder(object? sender, EventArgs e) => Post(OpenReceiveFolder);
     private void Exit(object? sender, EventArgs e) => Post(ShutdownApplication);
+    private void OnTrayContextMenuRequested(object? sender, (int ScreenX, int ScreenY) coords) =>
+        Post(() => ShowTrayContextMenu(coords.ScreenX, coords.ScreenY));
     private void Post(Action action) => _dispatcher.InvokeAsync(() => { if (!_disposed) action(); });
 
     internal void RecordAutoCollapseByOutsideClick() =>
@@ -416,7 +430,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
     public void ToggleShelfVisibility()
     {
-        if (_shelf?.IsVisible == true)
+        if (_shelf?.IsEffectivelyVisible == true)
         {
             HideShelf();
             return;
@@ -437,6 +451,146 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
     }
     public void HideShelf() => _shelf?.Collapse();
     public void ShutdownApplication() => _shutdownCallback();
+
+    private void ShowTrayContextMenu(int screenX, int screenY)
+    {
+        if (_disposed) return;
+
+        if (_trayContextMenu != null)
+        {
+            _trayContextMenu.IsOpen = false;
+            _trayContextMenu = null;
+        }
+
+        Window host = EnsureTrayMenuHost();
+        var resources = new ResourceDictionary();
+        resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("/LocalSendShelf.UI;component/Fluent.xaml", UriKind.Relative)
+        });
+        WindowTheme.ApplyResources(resources);
+
+        var menu = new ContextMenu
+        {
+            Resources = resources,
+            PlacementTarget = host,
+            Placement = PlacementMode.AbsolutePoint,
+            StaysOpen = false
+        };
+
+        menu.Items.Add(CreateTrayMenuItem("\uE8A7", UiStrings.T("显示 / 隐藏面板", "Show / Hide Shelf"), ToggleShelfVisibility));
+        menu.Items.Add(CreateTrayMenuItem("\uE8B7", UiStrings.T("打开接收文件夹", "Open Receive Folder"), OpenReceiveFolder));
+        menu.Items.Add(CreateTrayMenuItem("\uE713", UiStrings.T("设置…", "Settings…"), OpenSettingsDialog));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateTrayMenuItem(
+            "\uE7E8",
+            UiStrings.T("退出", "Exit"),
+            ShutdownApplication,
+            dangerStyle: resources["DangerMenuItem"] as Style));
+
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_trayContextMenu, menu))
+                _trayContextMenu = null;
+            if (_trayMenuHost is { IsVisible: true })
+                _trayMenuHost.Hide();
+        };
+
+        _trayContextMenu = menu;
+
+        var (dipX, dipY) = ConvertScreenPixelsToDip(screenX, screenY);
+        host.Left = dipX;
+        host.Top = dipY;
+        if (!host.IsVisible)
+            host.Show();
+
+        nint hostHwnd = new WindowInteropHelper(host).EnsureHandle();
+        _ = SetForegroundWindow(hostHwnd);
+
+        menu.HorizontalOffset = dipX;
+        menu.VerticalOffset = dipY;
+        menu.IsOpen = true;
+    }
+
+    private Window EnsureTrayMenuHost()
+    {
+        if (_trayMenuHost != null)
+            return _trayMenuHost;
+
+        _trayMenuHost = new Window
+        {
+            Width = 1,
+            Height = 1,
+            WindowStyle = WindowStyle.None,
+            AllowsTransparency = true,
+            Background = Brushes.Transparent,
+            ShowInTaskbar = false,
+            Topmost = true,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = -32000,
+            Top = -32000
+        };
+        new WindowInteropHelper(_trayMenuHost).EnsureHandle();
+        return _trayMenuHost;
+    }
+
+    private static MenuItem CreateTrayMenuItem(string glyph, string header, Action onClick, Style? dangerStyle = null)
+    {
+        var icon = new TextBlock
+        {
+            Text = glyph,
+            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+            FontSize = 12,
+            Width = 14,
+            TextAlignment = TextAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var item = new MenuItem
+        {
+            Header = header,
+            Icon = icon
+        };
+        if (dangerStyle != null)
+            item.Style = dangerStyle;
+        item.Click += (_, _) => onClick();
+        return item;
+    }
+
+    private static (double DipX, double DipY) ConvertScreenPixelsToDip(int screenX, int screenY)
+    {
+        var pt = new NativePoint { X = screenX, Y = screenY };
+        nint monitor = MonitorFromPoint(pt, MonitorDefaultToNearest);
+        if (monitor != 0 &&
+            GetDpiForMonitor(monitor, MdtEffectiveDpi, out uint dpiX, out uint dpiY) == 0 &&
+            dpiX > 0 && dpiY > 0)
+        {
+            return (screenX * 96.0 / dpiX, screenY * 96.0 / dpiY);
+        }
+
+        uint systemDpi = GetDpiForSystem();
+        double scale = (systemDpi > 0 ? systemDpi : 96u) / 96.0;
+        return (screenX / scale, screenY / scale);
+    }
+
+    private const uint MonitorDefaultToNearest = 2;
+    private const uint MdtEffectiveDpi = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint { public int X, Y; }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint MonitorFromPoint(NativePoint pt, uint dwFlags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(nint hmonitor, uint dpiType, out uint dpiX, out uint dpiY);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
 
     internal void OpenReceiveFolder()
     {
@@ -617,22 +771,30 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             if (!photo.Item.IsImage)
             {
                 string? previewPath = null;
+                ShellPreviewKind previewKind = ShellPreviewKind.None;
                 BitmapImage? preview = null;
                 try
                 {
-                    previewPath = await _fileSafetyService.TryExtractShellPreviewAsync(
+                    var resultWithKind = await _fileSafetyService.TryExtractShellPreviewWithKindAsync(
                         photo.Item.OriginalPath, _cacheDirectory, 256, token);
-                    if (!string.IsNullOrWhiteSpace(previewPath) && File.Exists(previewPath))
+                    if (resultWithKind != null &&
+                        !string.IsNullOrWhiteSpace(resultWithKind.PreviewPath) &&
+                        File.Exists(resultWithKind.PreviewPath))
+                    {
+                        previewPath = resultWithKind.PreviewPath;
+                        previewKind = resultWithKind.Kind;
                         preview = LoadFrozenBitmap(previewPath);
+                    }
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)
                 {
                     Trace.TraceWarning("提取文件预览失败：{0}", ex.Message);
                     previewPath = null;
+                    previewKind = ShellPreviewKind.None;
                     preview = null;
                 }
 
-                await _updates.Writer.WriteAsync(() => photo.SetFilePreview(previewPath, preview), token);
+                await _updates.Writer.WriteAsync(() => photo.SetFilePreview(previewPath, preview, previewKind), token);
                 continue;
             }
 
@@ -731,13 +893,35 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         if (!photo.Item.IsImage)
         {
             await _clipboardService.CopyFilesAsync([photo.Item.OriginalPath], token);
+            TriggerJustCopiedFeedback(photo);
             _shelf?.Notify(UiStrings.T("已复制文件", "File copied"));
             return;
         }
 
         string path = await Task.Run(() => Compatible(photo, token), token);
         await _clipboardService.CopyImageFromFileAsync(path, token);
+        TriggerJustCopiedFeedback(photo);
         _shelf?.Notify(UiStrings.T("已复制，可直接粘贴到微信 / AI / 网页", "Copied — paste directly into chat / AI / web"));
+    }
+
+    private void TriggerJustCopiedFeedback(PhotoViewModel photo)
+    {
+        int version = photo.BeginCopiedFeedback();
+        var duration = JustCopiedFeedbackDuration;
+        var token = _lifetime.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(duration, token).ConfigureAwait(false);
+                await _dispatcher.InvokeAsync(() =>
+                {
+                    if (!_disposed)
+                        photo.EndCopiedFeedback(version);
+                }, DispatcherPriority.Background, token);
+            }
+            catch (OperationCanceledException) { }
+        }, token);
     }
 
     internal void Reveal(PhotoViewModel photo) => _fileSafetyService.RevealInExplorer(photo.Item.OriginalPath);
@@ -913,9 +1097,18 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         _trayService.OpenFolderRequested -= OpenFolder;
         _trayService.OpenSettingsRequested -= OpenSettings;
         _trayService.ExitRequested -= Exit;
+        _trayService.ContextMenuRequested -= OnTrayContextMenuRequested;
+        if (_trayContextMenu != null)
+        {
+            _trayContextMenu.IsOpen = false;
+            _trayContextMenu = null;
+        }
+        _trayMenuHost?.Close();
+        _trayMenuHost = null;
         _fileWatcher.Dispose();
         _trayService.Dispose();
         _dialog?.Close();
+        _shelf?.Collapse(immediate: true);
         _shelf?.Close();
         _shelf = null;
     }

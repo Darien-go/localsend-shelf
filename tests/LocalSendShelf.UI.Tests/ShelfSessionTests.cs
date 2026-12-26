@@ -1,5 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using LocalSendShelf.Core.Localization;
 using LocalSendShelf.Core.Models;
 using Xunit;
@@ -197,6 +199,20 @@ public sealed class ShelfSessionTests : IDisposable
         Assert.Equal(expired, found[0]);
     }
 
+    private static BitmapImage CreateTestBitmap()
+    {
+        var bmp = new BitmapImage();
+        var pngBytes = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        using var ms = new MemoryStream(pngBytes);
+        bmp.BeginInit();
+        bmp.CacheOption = BitmapCacheOption.OnLoad;
+        bmp.StreamSource = ms;
+        bmp.EndInit();
+        bmp.Freeze();
+        return bmp;
+    }
+
     [Fact]
     public void PhotoViewModel_NonImageFile_ShowsBadgeAndMarksReadyEvenWhenPreviewIsNull()
     {
@@ -206,19 +222,131 @@ public sealed class ShelfSessionTests : IDisposable
         var longExt = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "archive.tarball"), 512, DateTimeOffset.UtcNow, false));
 
         Assert.True(pdf.IsNonImage);
+        Assert.Equal(CardPreviewKind.Badge, pdf.PreviewKind);
         Assert.True(pdf.ShowFileBadge);
-        Assert.False(pdf.ShowShellPreview);
+        Assert.False(pdf.ShowIconPreview);
+        Assert.False(pdf.ShowFullBleedPreview);
         Assert.False(pdf.ShowPlaceholder);
-        Assert.True(pdf.ShowTopLeftFormatTag);
+        Assert.False(pdf.ShowTopLeftFormatTag);
         Assert.Equal("PDF", pdf.ExtensionBadge);
         Assert.Equal("PDF", pdf.TopLeftTagText);
         Assert.Equal("FILE", noExt.ExtensionBadge);
         Assert.Equal("TARBAL", longExt.ExtensionBadge);
 
-        pdf.SetFilePreview(null, null);
+        pdf.SetFilePreview(null, null, ShellPreviewKind.None);
         Assert.Equal(ShelfItemStatus.Ready, pdf.Item.Status);
         Assert.Null(pdf.Item.ErrorMessage);
+        Assert.Equal(CardPreviewKind.Badge, pdf.PreviewKind);
         Assert.True(pdf.ShowFileBadge);
+        Assert.False(pdf.ShowTopLeftFormatTag);
+    }
+
+    [Fact]
+    public void PhotoViewModel_PreviewKindMapping_MapsThumbnailIconBadgeAndVideoPlayOverlay()
+    {
+        var batch = new ShelfBatchViewModel(DateTimeOffset.UtcNow);
+        var preview = CreateTestBitmap();
+
+        var video = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "clip.mp4"), 1024, DateTimeOffset.UtcNow, false));
+        video.SetFilePreview("thumb.png", preview, ShellPreviewKind.Thumbnail);
+        Assert.Equal(CardPreviewKind.Thumbnail, video.PreviewKind);
+        Assert.True(video.IsVideo);
+        Assert.True(video.ShowFullBleedPreview);
+        Assert.True(video.ShowVideoPlayOverlay);
+        Assert.True(video.ShowTopLeftFormatTag);
+        Assert.False(video.ShowIconPreview);
+        Assert.False(video.ShowFileBadge);
+
+        var pdfThumb = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "deck.pdf"), 2048, DateTimeOffset.UtcNow, false));
+        pdfThumb.SetFilePreview("pdf_thumb.png", preview, ShellPreviewKind.Thumbnail);
+        Assert.Equal(CardPreviewKind.Thumbnail, pdfThumb.PreviewKind);
+        Assert.False(pdfThumb.IsVideo);
+        Assert.True(pdfThumb.ShowFullBleedPreview);
+        Assert.False(pdfThumb.ShowVideoPlayOverlay);
+        Assert.True(pdfThumb.ShowTopLeftFormatTag);
+
+        var pdfIcon = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "notes.pdf"), 2048, DateTimeOffset.UtcNow, false));
+        pdfIcon.SetFilePreview("pdf_icon.png", preview, ShellPreviewKind.Icon);
+        Assert.Equal(CardPreviewKind.Icon, pdfIcon.PreviewKind);
+        Assert.True(pdfIcon.ShowIconPreview);
+        Assert.False(pdfIcon.ShowFullBleedPreview);
+        Assert.False(pdfIcon.ShowFileBadge);
+        Assert.False(pdfIcon.ShowTopLeftFormatTag);
+
+        var heic = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "IMG_1.heic"), 4096, DateTimeOffset.UtcNow, false));
+        Assert.Equal(CardPreviewKind.Photo, heic.PreviewKind);
+        Assert.True(heic.ShowTopLeftFormatTag);
+        Assert.Equal("HEIC", heic.TopLeftTagText);
+    }
+
+    [Theory]
+    [InlineData(".mp4", true, "#A78BFA")]
+    [InlineData(".mov", true, "#A78BFA")]
+    [InlineData(".mkv", true, "#A78BFA")]
+    [InlineData(".webm", true, "#A78BFA")]
+    [InlineData(".avi", true, "#A78BFA")]
+    [InlineData(".m4v", true, "#A78BFA")]
+    [InlineData(".pdf", false, "#F87171")]
+    [InlineData(".docx", false, "#60A5FA")]
+    [InlineData(".zip", false, "#FBBF24")]
+    [InlineData(".bin", false, "#9CA3AF")]
+    public void PhotoViewModel_VideoExtensionsAndSemanticTagColors_MatchSpecification(
+        string ext, bool expectedVideo, string expectedHex)
+    {
+        Assert.Equal(expectedVideo, PhotoViewModel.IsVideoExtension(ext));
+        Assert.Equal(expectedHex, PhotoViewModel.ResolveFormatTagHex(isHeic: false, ext));
+        Assert.Equal("#E5E7EB", PhotoViewModel.ResolveFormatTagHex(isHeic: true, ".heic"));
+    }
+
+    [Fact]
+    public void PhotoViewModel_JustCopied_TogglesAndRespectsVersionedReset()
+    {
+        var batch = new ShelfBatchViewModel(DateTimeOffset.UtcNow);
+        var photo = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "pic.jpg"), 100, DateTimeOffset.UtcNow, false));
+        var notified = new List<string?>();
+        photo.PropertyChanged += (_, e) => notified.Add(e.PropertyName);
+
+        Assert.False(photo.JustCopied);
+
+        int v1 = photo.BeginCopiedFeedback();
+        Assert.True(photo.JustCopied);
+        Assert.Contains(nameof(PhotoViewModel.JustCopied), notified);
+
+        int v2 = photo.BeginCopiedFeedback();
+        Assert.True(photo.JustCopied);
+
+        // Stale v1 reset must not clear v2.
+        photo.EndCopiedFeedback(v1);
+        Assert.True(photo.JustCopied);
+
+        photo.EndCopiedFeedback(v2);
+        Assert.False(photo.JustCopied);
+    }
+
+    [Fact]
+    public void PhotoViewModel_FormatTime_FormatsTodayYesterdayAndOlderInZhAndEn()
+    {
+        var today = new DateTime(2026, 4, 15, 0, 0, 0);
+        var todayTime = new DateTime(2026, 4, 15, 14, 30, 0);
+        var yesterdayTime = new DateTime(2026, 4, 14, 9, 5, 0);
+        var olderTime = new DateTime(2026, 3, 2, 18, 45, 0);
+
+        UiStrings.SetLanguage(UiStrings.ZhCn);
+        Assert.Equal("14:30", PhotoViewModel.FormatTime(todayTime, today));
+        Assert.Equal("昨天 09:05", PhotoViewModel.FormatTime(yesterdayTime, today));
+        Assert.Equal("03-02 18:45", PhotoViewModel.FormatTime(olderTime, today));
+
+        UiStrings.SetLanguage(UiStrings.EnUs);
+        Assert.Equal("14:30", PhotoViewModel.FormatTime(todayTime, today));
+        Assert.Equal("Yest. 09:05", PhotoViewModel.FormatTime(yesterdayTime, today));
+        Assert.Equal("Mar 2, 18:45", PhotoViewModel.FormatTime(olderTime, today));
+    }
+
+    [Fact]
+    public void WindowTheme_ResolveUiFontFamilyName_AdaptsToLanguage()
+    {
+        Assert.Equal("Microsoft YaHei UI, Segoe UI", WindowTheme.ResolveUiFontFamilyName(isEnglish: false));
+        Assert.Equal("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI", WindowTheme.ResolveUiFontFamilyName(isEnglish: true));
     }
 
     [Fact]

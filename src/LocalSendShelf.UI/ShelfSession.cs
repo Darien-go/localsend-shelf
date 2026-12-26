@@ -1,13 +1,23 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using LocalSendShelf.Core.Localization;
 using LocalSendShelf.Core.Models;
 
 namespace LocalSendShelf.UI;
+
+internal enum CardPreviewKind
+{
+    Photo,
+    Thumbnail,
+    Icon,
+    Badge
+}
 
 internal sealed record PersistedShelfEntry(
     string OriginalPath,
@@ -71,19 +81,62 @@ internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPrope
     public void Refresh() => PropertyChanged?.Invoke(this, new(null));
 }
 
-internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEntry file) : INotifyPropertyChanged
+internal sealed class PhotoViewModel : INotifyPropertyChanged
 {
-    public ShelfBatchViewModel Batch { get; } = batch;
-    public ShelfItem Item { get; private set; } = file.ToItem(batch.Id);
+    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"
+    };
+
+    private static readonly HashSet<string> DocumentExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+        ".txt", ".md", ".rtf", ".csv", ".pages", ".numbers", ".key", ".odt", ".ods", ".odp"
+    };
+
+    private static readonly HashSet<string> ArchiveExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz"
+    };
+
+    private static readonly Brush NeutralTagBrush = FreezeBrush("#FFE5E7EB");
+    private static readonly Brush VideoTagBrush = FreezeBrush("#FFA78BFA");
+    private static readonly Brush PdfTagBrush = FreezeBrush("#FFF87171");
+    private static readonly Brush DocumentTagBrush = FreezeBrush("#FF60A5FA");
+    private static readonly Brush ArchiveTagBrush = FreezeBrush("#FFFBBF24");
+    private static readonly Brush OtherTagBrush = FreezeBrush("#FF9CA3AF");
+
+    private int _copiedVersion;
+
+    public PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEntry file)
+    {
+        Batch = batch;
+        Item = file.ToItem(batch.Id);
+        PreviewKind = Item.IsImage ? CardPreviewKind.Photo : CardPreviewKind.Badge;
+    }
+
+    public ShelfBatchViewModel Batch { get; }
+    public ShelfItem Item { get; private set; }
     public BitmapImage? Preview { get; private set; }
+    public CardPreviewKind PreviewKind { get; private set; }
+    public bool JustCopied { get; private set; }
 
     public bool IsNonImage => !Item.IsImage;
-    public bool ShowImagePreview => Item.IsImage && Preview != null;
-    public bool ShowShellPreview => !Item.IsImage && Preview != null;
-    public bool ShowFileBadge => !Item.IsImage && Preview == null;
+    public bool IsVideo => IsVideoExtension(Item.Extension);
+
+    public bool ShowFullBleedPreview => Preview != null
+        && (PreviewKind == CardPreviewKind.Photo || PreviewKind == CardPreviewKind.Thumbnail);
+
+    public bool ShowIconPreview => Preview != null && PreviewKind == CardPreviewKind.Icon;
+    public bool ShowFileBadge => !Item.IsImage && PreviewKind == CardPreviewKind.Badge;
+    public bool ShowVideoPlayOverlay => PreviewKind == CardPreviewKind.Thumbnail && Preview != null && IsVideo;
     public bool ShowPlaceholder => Item.IsImage && Item.Status != ShelfItemStatus.Ready;
-    public bool ShowTopLeftFormatTag => Item.IsHeic || !Item.IsImage;
+
+    // Only show top-left format badge for HEIC photos or full-bleed non-image thumbnails (prevents duplicate PDF badges).
+    public bool ShowTopLeftFormatTag => Item.IsHeic || PreviewKind == CardPreviewKind.Thumbnail;
     public string TopLeftTagText => Item.IsHeic ? "HEIC" : ExtensionBadge;
+    public Brush TopLeftTagForeground => ResolveFormatTagBrush(Item.IsHeic, Item.Extension);
+    public Brush ExtensionBadgeForeground => ResolveFormatTagBrush(isHeic: false, Item.Extension);
 
     public string ExtensionBadge
     {
@@ -105,6 +158,7 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
 
     public string MetaText => $"{FormatSize(Item.FileSizeBytes)} · {FormatTime(Item.ArrivedAt.LocalDateTime)}";
     public string CopyActionLabel => UiStrings.T("复制", "Copy");
+    public string CopiedBadgeText => UiStrings.T("已复制", "Copied");
     public string CopyActionTooltip => Item.IsImage
         ? UiStrings.T("复制图片（也可直接单击卡片复制）", "Copy image (or click card)")
         : UiStrings.T("复制文件（也可直接单击卡片复制）", "Copy file (or click card)");
@@ -121,6 +175,38 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
+    internal static bool IsVideoExtension(string? extension) =>
+        !string.IsNullOrWhiteSpace(extension) && VideoExtensions.Contains(extension);
+
+    internal static string ResolveFormatTagHex(bool isHeic, string? extension)
+    {
+        if (isHeic) return "#E5E7EB";
+        if (string.IsNullOrWhiteSpace(extension)) return "#9CA3AF";
+        if (VideoExtensions.Contains(extension)) return "#A78BFA";
+        if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase)) return "#F87171";
+        if (DocumentExtensions.Contains(extension)) return "#60A5FA";
+        if (ArchiveExtensions.Contains(extension)) return "#FBBF24";
+        return "#9CA3AF";
+    }
+
+    private static Brush ResolveFormatTagBrush(bool isHeic, string? extension)
+    {
+        if (isHeic) return NeutralTagBrush;
+        if (string.IsNullOrWhiteSpace(extension)) return OtherTagBrush;
+        if (VideoExtensions.Contains(extension)) return VideoTagBrush;
+        if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase)) return PdfTagBrush;
+        if (DocumentExtensions.Contains(extension)) return DocumentTagBrush;
+        if (ArchiveExtensions.Contains(extension)) return ArchiveTagBrush;
+        return OtherTagBrush;
+    }
+
+    private static Brush FreezeBrush(string hex)
+    {
+        var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+        brush.Freeze();
+        return brush;
+    }
+
     private static string FormatSize(long bytes) => bytes switch
     {
         < 1024 => $"{bytes} B",
@@ -128,12 +214,15 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
         _ => $"{bytes / (1024.0 * 1024.0):0.0} MB"
     };
 
-    private static string FormatTime(DateTime local)
+    internal static string FormatTime(DateTime local, DateTime? referenceToday = null)
     {
-        var today = DateTime.Today;
-        if (local.Date == today) return local.ToString("HH:mm");
-        if (local.Date == today.AddDays(-1)) return UiStrings.T("昨天 ", "Yesterday ") + local.ToString("HH:mm");
-        return local.ToString("MM-dd HH:mm");
+        var today = (referenceToday ?? DateTime.Today).Date;
+        if (local.Date == today) return local.ToString("HH:mm", CultureInfo.InvariantCulture);
+        if (local.Date == today.AddDays(-1))
+            return UiStrings.T($"昨天 {local:HH:mm}", $"Yest. {local:HH:mm}");
+        return UiStrings.IsEnglish
+            ? local.ToString("MMM d, HH:mm", CultureInfo.InvariantCulture)
+            : local.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
     }
 
     public void Refresh() => PropertyChanged?.Invoke(this, new(null));
@@ -144,9 +233,37 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
         PropertyChanged?.Invoke(this, new(nameof(Item)));
     }
 
+    public int BeginCopiedFeedback()
+    {
+        int version = ++_copiedVersion;
+        if (!JustCopied)
+        {
+            JustCopied = true;
+            PropertyChanged?.Invoke(this, new(nameof(JustCopied)));
+        }
+        return version;
+    }
+
+    public void EndCopiedFeedback(int version)
+    {
+        if (version != _copiedVersion || !JustCopied)
+            return;
+        JustCopied = false;
+        PropertyChanged?.Invoke(this, new(nameof(JustCopied)));
+    }
+
+    public void SetJustCopied(bool copied)
+    {
+        _copiedVersion++;
+        if (JustCopied == copied) return;
+        JustCopied = copied;
+        PropertyChanged?.Invoke(this, new(nameof(JustCopied)));
+    }
+
     public void SetPreview(ThumbnailResult? result, BitmapImage? preview)
     {
         Preview = preview;
+        PreviewKind = CardPreviewKind.Photo;
         Item = Item with
         {
             Status = preview == null ? ShelfItemStatus.Failed : ShelfItemStatus.Ready,
@@ -160,9 +277,17 @@ internal sealed class PhotoViewModel(ShelfBatchViewModel batch, PersistedShelfEn
         PropertyChanged?.Invoke(this, new(null));
     }
 
-    public void SetFilePreview(string? thumbnailPath, BitmapImage? preview)
+    public void SetFilePreview(
+        string? thumbnailPath,
+        BitmapImage? preview,
+        ShellPreviewKind kind = ShellPreviewKind.None)
     {
         Preview = preview;
+        PreviewKind = preview == null
+            ? CardPreviewKind.Badge
+            : kind == ShellPreviewKind.Thumbnail
+                ? CardPreviewKind.Thumbnail
+                : CardPreviewKind.Icon;
         Item = Item with
         {
             Status = ShelfItemStatus.Ready,

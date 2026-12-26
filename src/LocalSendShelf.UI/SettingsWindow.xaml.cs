@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Localization;
 using LocalSendShelf.Core.Models;
@@ -34,8 +35,9 @@ public partial class SettingsWindow : Window
         _getSystemDownloadsDirectory = getSystemDownloadsDirectory;
         _save = save;
         InitializeComponent();
+        WindowTheme.ApplyLanguageFont(this);
         MaxHeight = SystemParameters.WorkArea.Height;
-        SourceInitialized += (_, _) => WindowTheme.Attach(this, integration);
+        SourceInitialized += (_, _) => WindowTheme.Attach(this, integration, isMainShelf: false);
         _automatic = string.IsNullOrWhiteSpace(settings.WatchDirectory);
         var probe = detect();
         _path = currentDirectory ?? (_automatic ? probe.DetectedPath : settings.WatchDirectory);
@@ -70,13 +72,21 @@ public partial class SettingsWindow : Window
             ?? options.ElementAt(1)).IsChecked = true;
 
         ApplyLocalization();
-        ShowDirectory(probe);
+        ShowDirectory(probe, showValidationError: false);
     }
 
     private void ApplyLocalization()
     {
+        WindowTheme.ApplyLanguageFont(this);
         Title = UiStrings.T("LocalSend Shelf · 设置", "LocalSend Shelf · Settings");
-        DirectorySectionTitle.Text = UiStrings.T("LocalSend 接收目录", "LocalSend Receive Folder");
+
+        DirectoryEyebrow.Text = UiStrings.T("接收目录", "Receive folder");
+        PopupEyebrow.Text = UiStrings.T("弹出与收起", "Popup & auto-hide");
+        GeneralEyebrow.Text = UiStrings.T("启动与语言", "Startup & language");
+        DismissEyebrow.Text = UiStrings.T("面板整理", "Shelf organization");
+        RecycleEyebrow.Text = UiStrings.T("原文件清理", "Original file cleanup");
+
+        DirectorySectionTitle.Text = UiStrings.T("LocalSend 接收目录", "LocalSend receive folder");
         BrowseButton.Content = UiStrings.T("选择文件夹", "Choose folder");
         DetectButton.Content = UiStrings.T("重新自动探测", "Re-detect");
 
@@ -91,9 +101,11 @@ public partial class SettingsWindow : Window
 
         StartupSwitch.Content = UiStrings.T("开机自动启动", "Launch at Windows startup");
         LanguageLabel.Text = UiStrings.T("界面语言", "Language");
+        LanguageAutoItem.Content = UiStrings.T("跟随系统", "System default");
 
         DismissBadgeText.Text = UiStrings.T("安全 · 不删原文件", "Safe · Keeps files");
-        DismissSwitch.Content = UiStrings.T("定时从面板移出（仅隐藏）", "Auto-dismiss from shelf (hide only)");
+        DismissSwitchTitle.Text = UiStrings.T("定时从面板移出（仅隐藏）", "Auto-dismiss from shelf (hide only)");
+        AutomationProperties.SetName(DismissSwitch, DismissSwitchTitle.Text);
         DismissDetailText.Text = UiStrings.T(
             "到点后只从本软件面板里隐藏，不会删除或移动电脑里的原文件；重启电脑后会保留未过期的项目，已钉住的项目不会被移出。",
             "Hides expired items from the shelf without deleting or moving files on disk. Pinned items are always kept.");
@@ -104,7 +116,8 @@ public partial class SettingsWindow : Window
         DismissOpt1440.Content = UiStrings.T("24 小时", "24 hr");
 
         RecycleBadgeText.Text = UiStrings.T("移入回收站", "Recycle Bin");
-        RecycleSwitch.Content = UiStrings.T("定时清理临时原文件", "Auto-recycle old received files");
+        RecycleSwitchTitle.Text = UiStrings.T("定时清理临时原文件", "Auto-recycle old received files");
+        AutomationProperties.SetName(RecycleSwitch, RecycleSwitchTitle.Text);
         WarningText.Text = UiStrings.T(
             "开启后将自动把超时的已接收原文件移入 Windows 回收站（可随时恢复），已钉住的项目不会被清理。",
             "Moves expired received files to the Windows Recycle Bin (recoverable). Pinned items are never recycled.");
@@ -129,7 +142,16 @@ public partial class SettingsWindow : Window
             "保存设置后生效；仅移入 Windows 回收站，不会直接永久删除。",
             "Takes effect after saving. Files are moved to the Windows Recycle Bin, never permanently deleted.");
         Decline.Content = UiStrings.T("取消", "Cancel");
-        ConfirmEnableButton.Content = UiStrings.T("确认开启", "Enable");
+        ConfirmEnableButtonText.Text = UiStrings.T("确认开启", "Enable");
+        AutomationProperties.SetName(ConfirmEnableButton, ConfirmEnableButtonText.Text);
+    }
+
+    private void SetStatusMessage(string message, bool isError)
+    {
+        ErrorLabel.Text = message;
+        ErrorLabel.SetResourceReference(
+            TextBlock.ForegroundProperty,
+            isError ? "Danger" : "Muted");
     }
 
     private void UpdateTimeoutValueLabel()
@@ -142,7 +164,7 @@ public partial class SettingsWindow : Window
     private void TimeoutSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         => UpdateTimeoutValueLabel();
 
-    private void ShowDirectory(LocalSendDirectoryProbeResult probe)
+    private void ShowDirectory(LocalSendDirectoryProbeResult probe, bool showValidationError = false)
     {
         PathLabel.Text = _path ?? UiStrings.T("尚未选择接收文件夹", "No receive folder selected");
         SourceLabel.Text = !probe.DirectoryExists || string.IsNullOrWhiteSpace(probe.DetectedPath)
@@ -150,9 +172,23 @@ public partial class SettingsWindow : Window
             : _automatic && string.Equals(_path, probe.DetectedPath, StringComparison.OrdinalIgnoreCase)
                 ? UiStrings.T($"自动探测 · {probe.SourceDescription}", $"Auto-detected · {probe.SourceDescription}")
                 : UiStrings.T($"自动探测结果 · {probe.DetectedPath}", $"Detected path · {probe.DetectedPath}");
-        ErrorLabel.Text = Directory.Exists(_path)
-            ? ""
-            : UiStrings.T("接收目录不存在或无法访问", "Receive folder does not exist or is inaccessible");
+
+        if (Directory.Exists(_path))
+        {
+            SetStatusMessage(string.Empty, isError: false);
+        }
+        else if (showValidationError)
+        {
+            SetStatusMessage(
+                UiStrings.T("接收目录不存在或无法访问", "Receive folder does not exist or is inaccessible"),
+                isError: true);
+        }
+        else
+        {
+            SetStatusMessage(
+                UiStrings.T("请选择可访问的接收文件夹", "Choose an accessible receive folder"),
+                isError: false);
+        }
     }
 
     private void BrowseClick(object sender, RoutedEventArgs e)
@@ -163,7 +199,7 @@ public partial class SettingsWindow : Window
         _automatic = false;
         _path = dialog.FolderName;
         ResetRecycleAuthorizationIfDirectoryChanged();
-        ShowDirectory(_detect());
+        ShowDirectory(_detect(), showValidationError: false);
     }
 
     private void DetectClick(object sender, RoutedEventArgs e)
@@ -175,7 +211,7 @@ public partial class SettingsWindow : Window
             _path = probe.DetectedPath;
             ResetRecycleAuthorizationIfDirectoryChanged();
         }
-        ShowDirectory(probe);
+        ShowDirectory(probe, showValidationError: false);
     }
 
     private void ResetRecycleAuthorizationIfDirectoryChanged()
@@ -244,7 +280,9 @@ public partial class SettingsWindow : Window
         RecycleSwitch.IsChecked = false;
         if (string.IsNullOrWhiteSpace(_path))
         {
-            ErrorLabel.Text = UiStrings.T("请先选择接收文件夹，再开启定时清理", "Choose a receive folder before enabling auto-recycle");
+            SetStatusMessage(
+                UiStrings.T("请先选择接收文件夹，再开启定时清理", "Choose a receive folder before enabling auto-recycle"),
+                isError: true);
             return;
         }
 
@@ -283,7 +321,9 @@ public partial class SettingsWindow : Window
     {
         if (!Directory.Exists(_path))
         {
-            ErrorLabel.Text = UiStrings.T("请选择可访问的接收文件夹", "Please choose an accessible receive folder");
+            SetStatusMessage(
+                UiStrings.T("请选择可访问的接收文件夹", "Please choose an accessible receive folder"),
+                isError: true);
             return;
         }
 
@@ -315,7 +355,9 @@ public partial class SettingsWindow : Window
         }
         catch (Exception)
         {
-            ErrorLabel.Text = UiStrings.T("保存失败，请检查目录和系统权限后重试", "Save failed. Please check folder and system permissions.");
+            SetStatusMessage(
+                UiStrings.T("保存失败，请检查目录和系统权限后重试", "Save failed. Please check folder and system permissions."),
+                isError: true);
         }
     }
 }
