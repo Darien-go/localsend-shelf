@@ -26,6 +26,7 @@ public interface ITrayService : IDisposable
     event EventHandler? OpenFolderRequested;
     event EventHandler? OpenSettingsRequested;
     event EventHandler? ExitRequested;
+    event EventHandler<(int ScreenX, int ScreenY)>? ContextMenuRequested { add { } remove { } }
 
     void Initialize();
     void UpdateStatusTooltip(string text);
@@ -46,6 +47,13 @@ public interface IWindowIntegrationService
 
     /// <summary>Apply Win11 rounded corners, dark/light immersive mode, and Acrylic backdrop.</summary>
     void ApplyWin11Backdrop(nint hwnd, bool darkMode);
+
+    /// <summary>
+    /// Apply clean Win11 DWM border color and optional dark titlebar caption color matching the app canvas
+    /// without requesting ineffective Acrylic backdrops on non-activating shelf windows.
+    /// </summary>
+    void ApplyWindowChromePolish(nint hwnd, bool isMainShelf, uint borderColorRef, uint captionColorRef)
+        => ApplyWin11Backdrop(hwnd, darkMode: true);
 
     /// <summary>Check whether Windows AppsUseLightTheme is dark mode.</summary>
     bool IsSystemDarkModeEnabled();
@@ -122,6 +130,20 @@ public interface IFileSafetyService
         int maxPixelSize = 256,
         CancellationToken ct = default)
         => Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// Extract a Windows Shell preview along with whether it is a true content thumbnail (e.g. video frame / PDF page)
+    /// or a fallback system file icon, so the UI can render full-bleed thumbnails vs centered icons cleanly.
+    /// </summary>
+    async Task<ShellPreviewResult?> TryExtractShellPreviewWithKindAsync(
+        string filePath,
+        string cacheRootDirectory,
+        int maxPixelSize = 256,
+        CancellationToken ct = default)
+    {
+        string? path = await TryExtractShellPreviewAsync(filePath, cacheRootDirectory, maxPixelSize, ct).ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(path) ? null : new ShellPreviewResult(path, ShellPreviewKind.Icon);
+    }
 
     /// <summary>Safely move a file into the Windows Recycle Bin (undoable, never permanent delete).</summary>
     Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default);

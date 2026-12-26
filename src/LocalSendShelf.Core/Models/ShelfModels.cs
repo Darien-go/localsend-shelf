@@ -10,6 +10,17 @@ public enum ShelfItemStatus
     Failed
 }
 
+public enum ShellPreviewKind
+{
+    None,
+    Thumbnail,
+    Icon
+}
+
+public sealed record ShellPreviewResult(
+    string PreviewPath,
+    ShellPreviewKind Kind);
+
 public sealed record ShelfItem
 {
     public required string Id { get; init; }
