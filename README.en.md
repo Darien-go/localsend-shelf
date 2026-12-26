@@ -69,7 +69,7 @@ Two portable Windows 11 (x64) archives are published on **GitHub Releases** (zer
 | Package | Size | Best for | Notes |
 | :--- | :---: | :--- | :--- |
 | **Portable (Recommended)**<br/>`LocalSendShelf-v*-win-x64-portable.zip` | ~67 MB | **Most Windows 11 users (including ARM64 via Prism)** | Bundles `.NET 10` runtime — unzip and run |
-| **Lightweight Single-File**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.65 MB | Developers with x64 `.NET 10 Desktop Runtime` installed | Uses system runtime — single `LocalSendShelf.exe` |
+| **Lightweight Single-File**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.72 MB | Developers with x64 `.NET 10 Desktop Runtime` installed | Uses system runtime — single `LocalSendShelf.exe` |
 
 ### First launch & uninstall
 1. Unzip anywhere and double-click `LocalSendShelf.exe`. Because this is an unsigned indie open-source app, click **More info → Run anyway** on the blue Windows SmartScreen prompt once.

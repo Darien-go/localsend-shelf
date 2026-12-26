@@ -71,7 +71,7 @@
 | 版本 | 体积 | 适用人群 | 说明 |
 | :--- | :---: | :--- | :--- |
 | **离线免环境便携版**（推荐）<br/>`LocalSendShelf-v*-win-x64-portable.zip` | ~67 MB | **绝大多数 Windows 11 用户（含 ARM64 转译）** | 自包含 `.NET 10` 运行时，解压双击即用 |
-| **超轻量单文件版**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.65 MB | 已装 x64 `.NET 10 Desktop Runtime` 的开发者 | 复用系统运行时，仅单个 `LocalSendShelf.exe` |
+| **超轻量单文件版**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.72 MB | 已装 x64 `.NET 10 Desktop Runtime` 的开发者 | 复用系统运行时，仅单个 `LocalSendShelf.exe` |
 
 ### 懒人捷径：复制提示词让 AI 助手帮你安全装好
 
