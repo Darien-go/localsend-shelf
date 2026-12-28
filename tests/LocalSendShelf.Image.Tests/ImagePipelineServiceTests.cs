@@ -258,10 +258,16 @@ public sealed class ImagePipelineServiceTests : IDisposable
     [InlineData("heic")]
     [InlineData("jpg")]
     [InlineData("png")]
-    [InlineData("webp")]
     [InlineData("bmp")]
     [InlineData("gif")]
-    public async Task StaticImage_ProducesFullResolutionClipboardAndScaledThumbnail(string extension)
+    public Task StaticImage_ProducesFullResolutionClipboardAndScaledThumbnail(string extension)
+        => AssertStaticImagePipelineAsync(extension);
+
+    [WebpWicFact]
+    public Task StaticWebpImage_ProducesFullResolutionClipboardAndScaledThumbnail()
+        => AssertStaticImagePipelineAsync("webp");
+
+    private async Task AssertStaticImagePipelineAsync(string extension)
     {
         string path = extension == "heic"
             ? Path.Combine(AppContext.BaseDirectory, "coral.heic")
@@ -1456,7 +1462,7 @@ public sealed class ImagePipelineServiceTests : IDisposable
         return ms.ToArray();
     }
 
-    private static byte[] CreateSolidWebP(int width, int height, byte r, byte g, byte b)
+    internal static byte[] CreateSolidWebP(int width, int height, byte r, byte g, byte b)
     {
         ulong bits = 0;
         int bitCount = 0;
@@ -1949,5 +1955,32 @@ public sealed class ImagePipelineServiceTests : IDisposable
                 crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
         }
         return ~crc;
+    }
+}
+
+internal sealed class WebpWicFactAttribute : FactAttribute
+{
+    private static readonly Lazy<bool> HasWebpWicDecoder = new(() =>
+    {
+        try
+        {
+            using var ms = new MemoryStream(ImagePipelineServiceTests.CreateSolidWebP(1, 1, 255, 127, 80));
+            _ = BitmapDecoder.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            return true;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+        catch (System.Runtime.InteropServices.COMException)
+        {
+            return false;
+        }
+    });
+
+    public WebpWicFactAttribute()
+    {
+        if (!HasWebpWicDecoder.Value)
+            Skip = "Host OS does not have the Windows WebP WIC Image Extension installed (e.g., Windows Server CI).";
     }
 }
