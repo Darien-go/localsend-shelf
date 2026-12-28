@@ -116,7 +116,8 @@
                             <Border Style="{StaticResource RowDivider}"/>
                             <CheckBox x:Name="IncludeNonImageSwitch" Style="{StaticResource Switch}"/>
                             <Border Style="{StaticResource RowDivider}"/>
-                            <CheckBox x:Name="GroupLivePhotosSwitch" Style="{StaticResource Switch}">
+                            <CheckBox x:Name="GroupLivePhotosSwitch" Style="{StaticResource Switch}"
+                                      IsEnabled="{Binding IsChecked, ElementName=IncludeNonImageSwitch, TargetNullValue=False}">
                                 <StackPanel Margin="0,2,0,2">
                                     <TextBlock x:Name="GroupLivePhotosTitle" Foreground="{DynamicResource Ink}" TextWrapping="Wrap"/>
                                     <TextBlock x:Name="GroupLivePhotosDesc" Foreground="{DynamicResource Muted}" FontSize="11"

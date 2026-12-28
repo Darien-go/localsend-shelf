@@ -532,6 +532,15 @@ public sealed class ShelfSessionTests : IDisposable
         Assert.Equal("v1.mp4", videoBatches[0].VisiblePhotos[0].Item.FileName);
         Assert.False(videoBatches[0].CanDragAll);
         Assert.Contains("1 项", videoBatches[0].Caption);
+        Assert.Contains("当前筛选", videoBatches[0].DragAllTooltip);
+        Assert.Contains("当前筛选", videoBatches[0].RemoveTooltip);
+        Assert.Contains("当前筛选", videoBatches[0].RecycleTooltip);
+
+        UiStrings.SetLanguage(UiStrings.EnUs);
+        Assert.Contains("filtered visible", videoBatches[0].DragAllTooltip);
+        Assert.Contains("filtered visible", videoBatches[0].RemoveTooltip);
+        Assert.Contains("filtered visible", videoBatches[0].RecycleTooltip);
+        UiStrings.SetLanguage(UiStrings.ZhCn);
 
         // Filter to Image -> batch has 2 images, so CanDragAll is true and Caption shows 2 photos.
         session.SetFilter(ShelfFileCategory.Image);
@@ -691,5 +700,124 @@ public sealed class ShelfSessionTests : IDisposable
         Assert.True(pdf.CanOpenPreview);
         Assert.False(exe.CanOpenPreview);
         Assert.False(bat.CanOpenPreview);
+    }
+
+    [Fact]
+    public void LivePhoto_OversizedMovOverwritingFoldedCompanion_DetachesOldCompanionAndAddsStandaloneVideo()
+    {
+        var session = new ShelfSession();
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-2);
+        string heic = Path.Combine(_tempDir, "IMG_OVER.HEIC");
+        string mov = Path.Combine(_tempDir, "IMG_OVER.MOV");
+
+        session.Add(
+        [
+            new PersistedShelfEntry(heic, 2_000_000, t0, false, FileLastWriteUtcTicks: 100, FileIdentityKey: "vol:h"),
+            new PersistedShelfEntry(mov, 3_000_000, t0.AddSeconds(1), false, FileLastWriteUtcTicks: 200, FileIdentityKey: "vol:m1")
+        ], 4, groupLivePhotos: true);
+
+        var folded = Assert.Single(session.Tracked);
+        Assert.True(folded.Item.IsLivePhoto);
+
+        // Now a >30 MB .MOV with the same stem arrives -> must detach old companion and appear as standalone video.
+        var added = session.Add(
+            [new PersistedShelfEntry(mov, 35L * 1024 * 1024, t0.AddSeconds(3), false, FileLastWriteUtcTicks: 300, FileIdentityKey: "vol:m2")],
+            4,
+            groupLivePhotos: true,
+            out bool mutated);
+
+        Assert.True(mutated);
+        var standaloneMov = Assert.Single(added);
+        Assert.Equal(mov, standaloneMov.Item.OriginalPath);
+        Assert.Equal(35L * 1024 * 1024, standaloneMov.Item.FileSizeBytes);
+        Assert.Equal(2, session.Count);
+        Assert.False(folded.Item.IsLivePhoto);
+        Assert.Null(folded.Item.LivePhotoVideoPath);
+    }
+
+    [Fact]
+    public void LivePhoto_PairingStalePinnedMovIntoExistingStill_PreservesIsPinned()
+    {
+        var session = new ShelfSession();
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-3);
+        string mov = Path.Combine(_tempDir, "IMG_PIN.MOV");
+        string heic = Path.Combine(_tempDir, "IMG_PIN.HEIC");
+
+        // MOV arrives early and is pinned; HEIC arrives >15s later so they don't initially pair.
+        session.Add([new PersistedShelfEntry(mov, 2_000_000, t0, IsPinned: true)], 4, groupLivePhotos: true);
+        session.Add([new PersistedShelfEntry(heic, 1_500_000, t0.AddSeconds(30), IsPinned: false)], 4, groupLivePhotos: true);
+        Assert.Equal(2, session.Count);
+
+        // Newer MOV arrives within 15s of HEIC -> replaces stale pinned MOV and folds into still, preserving IsPinned = true.
+        session.Add([new PersistedShelfEntry(mov, 2_100_000, t0.AddSeconds(32), IsPinned: false)], 4, groupLivePhotos: true, out bool mutated);
+
+        Assert.True(mutated);
+        var paired = Assert.Single(session.Tracked);
+        Assert.Equal(heic, paired.Item.OriginalPath);
+        Assert.True(paired.Item.IsLivePhoto);
+        Assert.True(paired.Item.IsPinned);
+    }
+
+    [Fact]
+    public void LivePhoto_SplitAllLivePhotos_UnfoldsAllFoldedCardsWithoutMarkingManualSplit()
+    {
+        var session = new ShelfSession();
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-2);
+        string h1 = Path.Combine(_tempDir, "A.HEIC");
+        string m1 = Path.Combine(_tempDir, "A.MOV");
+        string h2 = Path.Combine(_tempDir, "B.JPG");
+        string m2 = Path.Combine(_tempDir, "B.MOV");
+
+        session.Add(
+        [
+            new PersistedShelfEntry(h1, 1000, t0, IsPinned: true),
+            new PersistedShelfEntry(m1, 2000, t0.AddSeconds(1), IsPinned: false),
+            new PersistedShelfEntry(h2, 1000, t0.AddSeconds(2), IsPinned: false),
+            new PersistedShelfEntry(m2, 2000, t0.AddSeconds(3), IsPinned: false)
+        ], 10, groupLivePhotos: true);
+
+        Assert.Equal(2, session.Count);
+        Assert.All(session.Tracked, p => Assert.True(p.Item.IsLivePhoto));
+
+        var unfolded = session.SplitAllLivePhotos();
+        Assert.Equal(2, unfolded.Count);
+        Assert.Equal(4, session.Count);
+        Assert.DoesNotContain(session.Tracked, p => p.Item.IsLivePhoto);
+        Assert.True(session.Tracked.Single(p => p.Item.OriginalPath == m1).Item.IsPinned);
+        Assert.All(session.Tracked, p => Assert.False(p.IsLivePhotoSplit));
+    }
+
+    [Fact]
+    public void LivePhoto_ManualSplit_PersistsLivePhotoSplitInSnapshotAndDoesNotRefoldOnReload()
+    {
+        var session1 = new ShelfSession();
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-1);
+        string heic = Path.Combine(_tempDir, "SPLIT_01.HEIC");
+        string mov = Path.Combine(_tempDir, "SPLIT_01.MOV");
+
+        session1.Add(
+        [
+            new PersistedShelfEntry(heic, 1000, t0, false),
+            new PersistedShelfEntry(mov, 2000, t0.AddSeconds(1), false)
+        ], 4, groupLivePhotos: true);
+
+        var folded = Assert.Single(session1.Tracked);
+        var splitMov = session1.SplitLivePhoto(folded);
+        Assert.NotNull(splitMov);
+
+        string snapshotPath = Path.Combine(_tempDir, "split_session.json");
+        var exported = session1.ExportSnapshot();
+        Assert.Equal(2, exported.Count);
+        Assert.All(exported, e => Assert.True(e.LivePhotoSplit));
+        Assert.True(ShelfSession.SaveSnapshotFile(snapshotPath, exported));
+
+        // Reload into a brand-new session with groupLivePhotos=true -> must stay split!
+        var loaded = ShelfSession.LoadSnapshotFile(snapshotPath);
+        Assert.Equal(SnapshotLoadStatus.Loaded, loaded.Status);
+        var session2 = new ShelfSession();
+        session2.Add(loaded.Entries, 4, groupLivePhotos: true);
+
+        Assert.Equal(2, session2.Count);
+        Assert.DoesNotContain(session2.Tracked, p => p.Item.IsLivePhoto);
     }
 }

@@ -143,8 +143,17 @@
                                         <TextBlock Text="{Binding TopLeftTagText}" FontSize="10" FontWeight="SemiBold"
                                                    Foreground="{Binding TopLeftTagForeground}"/>
                                     </Border>
-                                    <Border Background="{DynamicResource Accent}" CornerRadius="5" Padding="4,2"
-                                            Visibility="{Binding Item.IsPinned, Converter={StaticResource VisibleIf}}">
+                                    <Border x:Name="TopLeftPinBadge" Background="{DynamicResource Accent}" CornerRadius="5" Padding="4,2">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Item.IsPinned}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
                                         <TextBlock Text="&#xE718;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                                    FontSize="10" Foreground="White"/>
                                     </Border>
@@ -211,6 +220,7 @@
                         <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource CardHoverBorder}"/>
                         <Setter TargetName="HoverTools" Property="Visibility" Value="Visible"/>
                         <Setter TargetName="HoverCopyPill" Property="Visibility" Value="Visible"/>
+                        <Setter TargetName="TopLeftPinBadge" Property="Visibility" Value="Collapsed"/>
                     </Trigger>
                     <DataTrigger Binding="{Binding JustCopied}" Value="True">
                         <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource Accent}"/>

@@ -31,13 +31,15 @@ internal sealed record PersistedShelfEntry(
     string? LivePhotoVideoPath = null,
     long LivePhotoVideoSizeBytes = 0,
     long LivePhotoVideoLastWriteUtcTicks = 0,
-    string? LivePhotoVideoIdentityKey = null)
+    string? LivePhotoVideoIdentityKey = null,
+    bool LivePhotoSplit = false)
 {
-    public static PersistedShelfEntry FromItem(ShelfItem item, bool dismissed) =>
+    public static PersistedShelfEntry FromItem(ShelfItem item, bool dismissed, bool livePhotoSplit = false) =>
         new(item.OriginalPath, item.FileSizeBytes, item.ArrivedAt, item.IsPinned,
             dismissed, item.FileLastWriteUtcTicks, item.FileIdentityKey,
             item.LivePhotoVideoPath, item.LivePhotoVideoSizeBytes,
-            item.LivePhotoVideoLastWriteUtcTicks, item.LivePhotoVideoIdentityKey);
+            item.LivePhotoVideoLastWriteUtcTicks, item.LivePhotoVideoIdentityKey,
+            livePhotoSplit);
 
     public ShelfItem ToItem(string batchId) => new()
     {
@@ -66,13 +68,16 @@ internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPrope
     public string Id { get; } = Guid.NewGuid().ToString("N");
     private readonly DateTimeOffset _started = started;
     private IReadOnlyList<PhotoViewModel>? _visiblePhotos;
+    private ShelfFileCategory _activeFilter = ShelfFileCategory.All;
 
     public DateTimeOffset LastArrival { get; set; } = started;
     public List<PhotoViewModel> Photos { get; } = [];
     public IReadOnlyList<PhotoViewModel> VisiblePhotos => _visiblePhotos ?? Photos;
+    private bool IsFiltered => _activeFilter != ShelfFileCategory.All;
 
     public void ApplyFilter(ShelfFileCategory filter)
     {
+        _activeFilter = filter;
         _visiblePhotos = filter == ShelfFileCategory.All
             ? null
             : Photos.Where(p => p.Item.Category == filter).ToList();
@@ -93,11 +98,17 @@ internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPrope
 
     public bool CanDragAll => VisiblePhotos.Count >= 2;
     public string DragLabel => UiStrings.T($"拖出本轮全部 ({VisiblePhotos.Count})", $"Drag all ({VisiblePhotos.Count})");
-    public string DragAllTooltip => UiStrings.T("按住拖动即可一次性拖出本轮全部文件", "Hold and drag to drop all items in this batch");
+    public string DragAllTooltip => IsFiltered
+        ? UiStrings.T("按住拖动即可一次性拖出本轮当前筛选的可见文件", "Hold and drag to drop currently filtered visible items in this batch")
+        : UiStrings.T("按住拖动即可一次性拖出本轮全部文件", "Hold and drag to drop all items in this batch");
     public string RemoveLabel => UiStrings.T("移出", "Remove");
-    public string RemoveTooltip => UiStrings.T("仅从面板移出本轮，保留电脑原文件", "Remove batch from shelf (keep files)");
+    public string RemoveTooltip => IsFiltered
+        ? UiStrings.T("仅从面板移出本轮当前筛选的可见文件，保留电脑原文件", "Remove currently filtered visible items in this batch from shelf (keep files)")
+        : UiStrings.T("仅从面板移出本轮，保留电脑原文件", "Remove batch from shelf (keep files)");
     public string RecycleLabel => UiStrings.T("回收站", "Recycle");
-    public string RecycleTooltip => UiStrings.T("将本轮原文件移入 Windows 回收站", "Move batch files to Recycle Bin");
+    public string RecycleTooltip => IsFiltered
+        ? UiStrings.T("将本轮当前筛选的可见原文件移入 Windows 回收站", "Move currently filtered visible items in this batch to Recycle Bin")
+        : UiStrings.T("将本轮原文件移入 Windows 回收站", "Move batch files to Recycle Bin");
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public void Refresh() => PropertyChanged?.Invoke(this, new(null));
@@ -120,6 +131,7 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
         Batch = batch;
         Item = file.ToItem(batch.Id);
         PreviewKind = Item.IsImage ? CardPreviewKind.Photo : CardPreviewKind.Badge;
+        IsLivePhotoSplit = file.LivePhotoSplit;
     }
 
     public ShelfBatchViewModel Batch { get; }
@@ -127,6 +139,7 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
     public BitmapImage? Preview { get; private set; }
     public CardPreviewKind PreviewKind { get; private set; }
     public bool JustCopied { get; private set; }
+    public bool IsLivePhotoSplit { get; private set; }
 
     public bool IsNonImage => !Item.IsImage;
     public bool IsVideo => IsVideoExtension(Item.Extension);
@@ -309,6 +322,8 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new(null));
     }
 
+    public void MarkLivePhotoSplit() => IsLivePhotoSplit = true;
+
     public int BeginCopiedFeedback()
     {
         int version = ++_copiedVersion;
@@ -470,56 +485,83 @@ internal sealed class ShelfSession
         var added = new List<PhotoViewModel>();
         sessionMutated = false;
 
-        foreach (var rawFile in files.OrderBy(f => f.ArrivedAt))
+        var orderedFiles = files.OrderBy(f => f.ArrivedAt).ToList();
+        foreach (var entry in orderedFiles)
+        {
+            if (entry.LivePhotoSplit)
+                _splitLivePhotoStems.Add(GetLivePhotoStemKey(entry.OriginalPath));
+        }
+
+        foreach (var rawFile in orderedFiles)
         {
             var file = rawFile;
             string ext = Path.GetExtension(file.OriginalPath);
+            string stemKey = GetLivePhotoStemKey(file.OriginalPath);
 
-            // If this .MOV is already attached to an existing Live Photo card, update companion metadata in-place.
-            if (groupLivePhotos && AppConstants.IsLivePhotoCompanionExtension(ext))
+            // Handle incoming .MOV: check existing folded Live Photo owner first.
+            if (AppConstants.IsLivePhotoCompanionExtension(ext))
             {
                 var existingOwner = _tracked.Values.FirstOrDefault(p =>
                     p.Item.IsLivePhoto &&
-                    string.Equals(p.Item.LivePhotoVideoPath, file.OriginalPath, StringComparison.OrdinalIgnoreCase));
+                    (string.Equals(p.Item.LivePhotoVideoPath, file.OriginalPath, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(GetLivePhotoStemKey(p.Item.OriginalPath), stemKey, StringComparison.OrdinalIgnoreCase)));
                 if (existingOwner != null)
                 {
-                    if (file.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes)
+                    if (groupLivePhotos &&
+                        !_splitLivePhotoStems.Contains(stemKey) &&
+                        file.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes)
                     {
+                        if (file.IsPinned && !existingOwner.Item.IsPinned)
+                            existingOwner.TogglePin();
                         existingOwner.AttachLivePhotoVideo(
                             file.OriginalPath,
                             file.FileSizeBytes,
                             file.FileLastWriteUtcTicks,
                             file.FileIdentityKey);
                         sessionMutated = true;
+                        continue;
                     }
-                    continue;
-                }
 
-                // Pair incoming short .MOV with an already-tracked still photo.
-                if (file.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes)
-                {
-                    string stemKey = GetLivePhotoStemKey(file.OriginalPath);
-                    if (!_splitLivePhotoStems.Contains(stemKey))
+                    // Companion grew beyond 30 MB (or grouping is disabled / stem marked split):
+                    // detach from still and continue adding this .MOV as a standalone video card.
+                    existingOwner.DetachLivePhotoVideo();
+                    if (file.FileSizeBytes > AppConstants.MaxLivePhotoCompanionSizeBytes)
                     {
-                        var stillMatch = _tracked.Values.FirstOrDefault(p =>
-                            !p.Item.IsLivePhoto &&
-                            AppConstants.IsLivePhotoStillExtension(p.Item.Extension) &&
-                            string.Equals(GetLivePhotoStemKey(p.Item.OriginalPath), stemKey, StringComparison.OrdinalIgnoreCase) &&
-                            Math.Abs((p.Item.ArrivedAt - file.ArrivedAt).TotalSeconds) <= AppConstants.LivePhotoPairingWindowSeconds);
+                        _splitLivePhotoStems.Add(stemKey);
+                        existingOwner.MarkLivePhotoSplit();
+                        file = file with { LivePhotoSplit = true };
+                    }
+                    sessionMutated = true;
+                }
+                else if (groupLivePhotos &&
+                    file.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes &&
+                    !_splitLivePhotoStems.Contains(stemKey))
+                {
+                    // Pair incoming short .MOV with an already-tracked still photo.
+                    var stillMatch = _tracked.Values.FirstOrDefault(p =>
+                        !p.Item.IsLivePhoto &&
+                        AppConstants.IsLivePhotoStillExtension(p.Item.Extension) &&
+                        string.Equals(GetLivePhotoStemKey(p.Item.OriginalPath), stemKey, StringComparison.OrdinalIgnoreCase) &&
+                        Math.Abs((p.Item.ArrivedAt - file.ArrivedAt).TotalSeconds) <= AppConstants.LivePhotoPairingWindowSeconds);
 
-                        if (stillMatch != null)
+                    if (stillMatch != null)
+                    {
+                        if (_tracked.TryGetValue(file.OriginalPath, out var staleMov))
                         {
-                            if (_tracked.TryGetValue(file.OriginalPath, out var staleMov))
-                                RemoveInternal(staleMov);
-
-                            stillMatch.AttachLivePhotoVideo(
-                                file.OriginalPath,
-                                file.FileSizeBytes,
-                                file.FileLastWriteUtcTicks,
-                                file.FileIdentityKey);
-                            sessionMutated = true;
-                            continue;
+                            if (staleMov.Item.IsPinned && !stillMatch.Item.IsPinned)
+                                stillMatch.TogglePin();
+                            RemoveInternal(staleMov);
                         }
+                        if (file.IsPinned && !stillMatch.Item.IsPinned)
+                            stillMatch.TogglePin();
+
+                        stillMatch.AttachLivePhotoVideo(
+                            file.OriginalPath,
+                            file.FileSizeBytes,
+                            file.FileLastWriteUtcTicks,
+                            file.FileIdentityKey);
+                        sessionMutated = true;
+                        continue;
                     }
                 }
             }
@@ -527,30 +569,27 @@ internal sealed class ShelfSession
             // Pair incoming still photo with an already-tracked short .MOV card.
             if (groupLivePhotos &&
                 AppConstants.IsLivePhotoStillExtension(ext) &&
-                string.IsNullOrWhiteSpace(file.LivePhotoVideoPath))
+                string.IsNullOrWhiteSpace(file.LivePhotoVideoPath) &&
+                !_splitLivePhotoStems.Contains(stemKey))
             {
-                string stemKey = GetLivePhotoStemKey(file.OriginalPath);
-                if (!_splitLivePhotoStems.Contains(stemKey))
-                {
-                    var movMatch = _tracked.Values.FirstOrDefault(p =>
-                        AppConstants.IsLivePhotoCompanionExtension(p.Item.Extension) &&
-                        p.Item.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes &&
-                        string.Equals(GetLivePhotoStemKey(p.Item.OriginalPath), stemKey, StringComparison.OrdinalIgnoreCase) &&
-                        Math.Abs((file.ArrivedAt - p.Item.ArrivedAt).TotalSeconds) <= AppConstants.LivePhotoPairingWindowSeconds);
+                var movMatch = _tracked.Values.FirstOrDefault(p =>
+                    AppConstants.IsLivePhotoCompanionExtension(p.Item.Extension) &&
+                    p.Item.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes &&
+                    string.Equals(GetLivePhotoStemKey(p.Item.OriginalPath), stemKey, StringComparison.OrdinalIgnoreCase) &&
+                    Math.Abs((file.ArrivedAt - p.Item.ArrivedAt).TotalSeconds) <= AppConstants.LivePhotoPairingWindowSeconds);
 
-                    if (movMatch != null)
+                if (movMatch != null)
+                {
+                    file = file with
                     {
-                        file = file with
-                        {
-                            IsPinned = file.IsPinned || movMatch.Item.IsPinned,
-                            LivePhotoVideoPath = movMatch.Item.OriginalPath,
-                            LivePhotoVideoSizeBytes = movMatch.Item.FileSizeBytes,
-                            LivePhotoVideoLastWriteUtcTicks = movMatch.Item.FileLastWriteUtcTicks,
-                            LivePhotoVideoIdentityKey = movMatch.Item.FileIdentityKey
-                        };
-                        RemoveInternal(movMatch);
-                        sessionMutated = true;
-                    }
+                        IsPinned = file.IsPinned || movMatch.Item.IsPinned,
+                        LivePhotoVideoPath = movMatch.Item.OriginalPath,
+                        LivePhotoVideoSizeBytes = movMatch.Item.FileSizeBytes,
+                        LivePhotoVideoLastWriteUtcTicks = movMatch.Item.FileLastWriteUtcTicks,
+                        LivePhotoVideoIdentityKey = movMatch.Item.FileIdentityKey
+                    };
+                    RemoveInternal(movMatch);
+                    sessionMutated = true;
                 }
             }
 
@@ -567,10 +606,12 @@ internal sealed class ShelfSession
                     continue;
                 }
                 pinned = previous.Item.IsPinned;
+                if (previous.IsLivePhotoSplit && !file.LivePhotoSplit)
+                    file = file with { LivePhotoSplit = true };
                 if (previous.Item.IsLivePhoto &&
                     string.IsNullOrWhiteSpace(file.LivePhotoVideoPath) &&
                     groupLivePhotos &&
-                    !_splitLivePhotoStems.Contains(GetLivePhotoStemKey(file.OriginalPath)))
+                    !_splitLivePhotoStems.Contains(stemKey))
                 {
                     file = file with
                     {
@@ -591,6 +632,9 @@ internal sealed class ShelfSession
             }
             if (file.ArrivedAt > batch.LastArrival) batch.LastArrival = file.ArrivedAt;
 
+            if (_splitLivePhotoStems.Contains(stemKey) && !file.LivePhotoSplit)
+                file = file with { LivePhotoSplit = true };
+
             var photo = new PhotoViewModel(batch, file);
             if (pinned && !photo.Item.IsPinned) photo.TogglePin();
             batch.Photos.Add(photo);
@@ -610,7 +654,40 @@ internal sealed class ShelfSession
         if (!Contains(photo) || !photo.Item.IsLivePhoto || string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath))
             return null;
 
-        string videoPath = photo.Item.LivePhotoVideoPath;
+        _splitLivePhotoStems.Add(GetLivePhotoStemKey(photo.Item.OriginalPath));
+        photo.MarkLivePhotoSplit();
+
+        var movCard = DetachIntoStandaloneMov(photo, markSplit: true);
+        Rebuild();
+        return movCard;
+    }
+
+    public List<PhotoViewModel> SplitAllLivePhotos()
+    {
+        var created = new List<PhotoViewModel>();
+        bool anyChanged = false;
+        var folded = _tracked.Values
+            .Where(p => p.Item.IsLivePhoto && !string.IsNullOrWhiteSpace(p.Item.LivePhotoVideoPath))
+            .ToArray();
+
+        foreach (var photo in folded)
+        {
+            if (!Contains(photo) || !photo.Item.IsLivePhoto) continue;
+            var movCard = DetachIntoStandaloneMov(photo, markSplit: false);
+            if (movCard != null)
+                created.Add(movCard);
+            anyChanged = true;
+        }
+
+        if (anyChanged)
+            Rebuild();
+
+        return created;
+    }
+
+    private PhotoViewModel? DetachIntoStandaloneMov(PhotoViewModel photo, bool markSplit)
+    {
+        string videoPath = photo.Item.LivePhotoVideoPath!;
         long videoSize = photo.Item.LivePhotoVideoSizeBytes;
         long videoTicks = photo.Item.LivePhotoVideoLastWriteUtcTicks;
         string? videoIdentity = photo.Item.LivePhotoVideoIdentityKey;
@@ -621,12 +698,12 @@ internal sealed class ShelfSession
             catch { }
         }
 
-        _splitLivePhotoStems.Add(GetLivePhotoStemKey(photo.Item.OriginalPath));
         photo.DetachLivePhotoVideo();
 
-        if (_tracked.ContainsKey(videoPath))
+        if (_tracked.TryGetValue(videoPath, out var existingMov))
         {
-            Rebuild();
+            if (markSplit)
+                existingMov.MarkLivePhotoSplit();
             return null;
         }
 
@@ -637,14 +714,13 @@ internal sealed class ShelfSession
             photo.Item.IsPinned,
             DismissedFromShelf: false,
             FileLastWriteUtcTicks: videoTicks,
-            FileIdentityKey: videoIdentity);
+            FileIdentityKey: videoIdentity,
+            LivePhotoSplit: markSplit || photo.IsLivePhotoSplit);
 
         var movCard = new PhotoViewModel(photo.Batch, movEntry);
         int index = photo.Batch.Photos.IndexOf(photo);
         photo.Batch.Photos.Insert(index >= 0 ? index + 1 : photo.Batch.Photos.Count, movCard);
         _tracked.Add(videoPath, movCard);
-
-        Rebuild();
         return movCard;
     }
 
@@ -689,25 +765,40 @@ internal sealed class ShelfSession
             photo.Refresh();
     }
 
-    public IReadOnlyList<PersistedShelfEntry> ExportSnapshot(IEnumerable<ShelfItem>? hiddenRecycleItems = null)
+    public IReadOnlyList<PersistedShelfEntry> ExportSnapshot(
+        IEnumerable<ShelfItem>? hiddenRecycleItems = null,
+        IReadOnlySet<string>? excludedPaths = null)
     {
         var list = _tracked.Values
+            .Where(p => excludedPaths == null || !excludedPaths.Contains(p.Item.OriginalPath))
             .OrderBy(p => p.Item.ArrivedAt)
-            .Select(p => PersistedShelfEntry.FromItem(p.Item, dismissed: false))
+            .Select(p => PersistedShelfEntry.FromItem(
+                p.Item,
+                dismissed: false,
+                livePhotoSplit: p.IsLivePhotoSplit || _splitLivePhotoStems.Contains(GetLivePhotoStemKey(p.Item.OriginalPath))))
             .ToList();
 
         if (hiddenRecycleItems != null)
         {
-            var liveCompanionPaths = _tracked.Values
-                .Where(p => p.Item.IsLivePhoto && !string.IsNullOrWhiteSpace(p.Item.LivePhotoVideoPath))
-                .Select(p => p.Item.LivePhotoVideoPath!)
+            var visiblePaths = list
+                .Select(e => e.OriginalPath)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in list)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.LivePhotoVideoPath))
+                    visiblePaths.Add(entry.LivePhotoVideoPath);
+            }
 
             foreach (var item in hiddenRecycleItems)
             {
-                if (!_tracked.ContainsKey(item.OriginalPath) && !liveCompanionPaths.Contains(item.OriginalPath))
+                if (excludedPaths != null && excludedPaths.Contains(item.OriginalPath))
+                    continue;
+                if (!visiblePaths.Contains(item.OriginalPath))
                 {
-                    list.Add(PersistedShelfEntry.FromItem(item, dismissed: true));
+                    list.Add(PersistedShelfEntry.FromItem(
+                        item,
+                        dismissed: true,
+                        livePhotoSplit: _splitLivePhotoStems.Contains(GetLivePhotoStemKey(item.OriginalPath))));
                 }
             }
         }
