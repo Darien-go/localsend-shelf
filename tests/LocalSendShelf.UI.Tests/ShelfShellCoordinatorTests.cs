@@ -471,6 +471,207 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
         });
     }
 
+    [Fact]
+    public void Decode_VideoAndPdf_ExtractsMediaMetadataAndUpdatesBadges_WithoutBlockingWhenNull()
+    {
+        string mp4Path = Path.Combine(_receiveDir, "movie.mp4");
+        string pdfPath = Path.Combine(_receiveDir, "manual.pdf");
+        string nullMetaMp4 = Path.Combine(_receiveDir, "short.mkv");
+        File.WriteAllBytes(mp4Path, [0, 0, 0, 1]);
+        File.WriteAllBytes(pdfPath, [0x25, 0x50, 0x44, 0x46]);
+        File.WriteAllBytes(nullMetaMp4, [0, 0, 0, 2]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            harness.FileSafety.MediaMetadataResolver = path => Path.GetFileName(path) switch
+            {
+                "movie.mp4" => new FileMediaMetadata(Duration: new TimeSpan(1, 5, 12)),
+                "manual.pdf" => new FileMediaMetadata(PageCount: 24),
+                _ => null
+            };
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                harness.FileWatcher.RaiseArrived(mp4Path, 4, now);
+                harness.FileWatcher.RaiseArrived(pdfPath, 4, now.AddMilliseconds(100));
+                harness.FileWatcher.RaiseArrived(nullMetaMp4, 4, now.AddMilliseconds(200));
+
+                await WaitUntilAsync(() =>
+                    coordinator.Session.Count == 3
+                    && coordinator.Session.Tracked.All(p => p.Item.Status == ShelfItemStatus.Ready)
+                    && coordinator.Session.Tracked.Single(p => p.Item.FileName == "movie.mp4").MediaBadgeText == "1:05:12"
+                    && coordinator.Session.Tracked.Single(p => p.Item.FileName == "manual.pdf").MediaBadgeText == "24 页");
+
+                var mkv = coordinator.Session.Tracked.Single(p => p.Item.FileName == "short.mkv");
+                Assert.Equal(ShelfItemStatus.Ready, mkv.Item.Status);
+                Assert.Null(mkv.MediaBadgeText);
+                Assert.False(mkv.ShowMediaBadge);
+            }
+        });
+    }
+
+    [Fact]
+    public void LivePhoto_RecycleRecyclesBothStillAndCompanionMov_AndRemoveWithAutoRecycleTracksBoth()
+    {
+        string heic1 = Path.Combine(_receiveDir, "IMG_7001.HEIC");
+        string mov1 = Path.Combine(_receiveDir, "IMG_7001.MOV");
+        string heic2 = Path.Combine(_receiveDir, "IMG_7002.HEIC");
+        string mov2 = Path.Combine(_receiveDir, "IMG_7002.MOV");
+        File.WriteAllBytes(heic1, [1, 2, 3]);
+        File.WriteAllBytes(mov1, [4, 5, 6]);
+        File.WriteAllBytes(heic2, [7, 8, 9]);
+        File.WriteAllBytes(mov2, [10, 11, 12]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator(new AppSettings
+            {
+                WatchDirectory = _receiveDir,
+                IncludeNonImageFiles = true,
+                GroupLivePhotos = true,
+                EnableAutoRecycleOriginals = true,
+                AutoRecycleConfirmedByUser = true,
+                AutoRecycleAuthorizedDirectory = _receiveDir,
+                UiLanguage = UiStrings.ZhCn
+            });
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+
+                // Arrival via watcher pairs both Live Photos.
+                harness.FileWatcher.RaiseArrived(heic1, 3, now);
+                harness.FileWatcher.RaiseArrived(mov1, 3, now.AddMilliseconds(200));
+                harness.FileWatcher.RaiseArrived(mov2, 3, now.AddMilliseconds(400));
+                harness.FileWatcher.RaiseArrived(heic2, 3, now.AddMilliseconds(600));
+
+                await WaitUntilAsync(() =>
+                    coordinator.Session.Count == 2
+                    && coordinator.Session.Tracked.All(p => p.Item.IsLivePhoto));
+
+                var card1 = coordinator.Session.Tracked.Single(p => p.Item.FileName == "IMG_7001.HEIC");
+                var card2 = coordinator.Session.Tracked.Single(p => p.Item.FileName == "IMG_7002.HEIC");
+
+                // CopyLiveVideo copies the companion MOV via CopyFilesAsync.
+                await coordinator.CopyLiveVideo(card1);
+                Assert.Single(harness.Clipboard.CopiedFileLists);
+                Assert.Equal([mov1], harness.Clipboard.CopiedFileLists[0]);
+
+                // Recycling folded Live Photo card1 recycles BOTH still and companion MOV.
+                await coordinator.Remove([card1], recycle: true);
+                Assert.Contains(heic1, harness.FileSafety.RecycledPaths);
+                Assert.Contains(mov1, harness.FileSafety.RecycledPaths);
+                Assert.Equal(1, coordinator.Session.Count);
+
+                // Removing folded Live Photo card2 from shelf while B-tier auto-recycle is active tracks BOTH paths.
+                await coordinator.Remove([card2], recycle: false);
+                Assert.Equal(0, coordinator.Session.Count);
+                Assert.True(coordinator.HiddenRecycleItems.ContainsKey(heic2));
+                Assert.True(coordinator.HiddenRecycleItems.ContainsKey(mov2));
+                Assert.Equal("vol:IMG_7002.HEIC", coordinator.HiddenRecycleItems[heic2].FileIdentityKey);
+                Assert.Equal("vol:IMG_7002.MOV", coordinator.HiddenRecycleItems[mov2].FileIdentityKey);
+            }
+        });
+    }
+
+    [Fact]
+    public void LivePhoto_SplitEnqueuesStandaloneMovForDecodeAndMetadata()
+    {
+        string heic = Path.Combine(_receiveDir, "IMG_8888.HEIC");
+        string mov = Path.Combine(_receiveDir, "IMG_8888.MOV");
+        File.WriteAllBytes(heic, [1, 2, 3]);
+        File.WriteAllBytes(mov, [4, 5, 6]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            harness.FileSafety.MediaMetadataResolver = path =>
+                path.EndsWith(".MOV", StringComparison.OrdinalIgnoreCase)
+                    ? new FileMediaMetadata(Duration: TimeSpan.FromSeconds(3))
+                    : null;
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                var added = coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic, 3, now, false),
+                    new PersistedShelfEntry(mov, 3, now.AddSeconds(1), false)
+                ], 4, groupLivePhotos: true);
+
+                var liveCard = Assert.Single(added);
+                Assert.True(liveCard.Item.IsLivePhoto);
+
+                coordinator.SplitLivePhoto(liveCard);
+
+                await WaitUntilAsync(() =>
+                    coordinator.Session.Count == 2
+                    && coordinator.Session.Tracked.Single(p => p.Item.FileName == "IMG_8888.MOV").MediaBadgeText == "0:03");
+
+                var standaloneMov = coordinator.Session.Tracked.Single(p => p.Item.FileName == "IMG_8888.MOV");
+                Assert.Equal(ShelfItemStatus.Ready, standaloneMov.Item.Status);
+                Assert.Contains(mov, harness.FileSafety.ShellPreviewRequestedPaths);
+            }
+        });
+    }
+
+    [Fact]
+    public void OpenItemWithDefaultApp_OpensSafeMediaAndBlocksExecutablesWithNotification()
+    {
+        string mp4Path = Path.Combine(_receiveDir, "clip.mp4");
+        string pdfPath = Path.Combine(_receiveDir, "guide.pdf");
+        string exePath = Path.Combine(_receiveDir, "setup.exe");
+        string batPath = Path.Combine(_receiveDir, "script.bat");
+        File.WriteAllBytes(mp4Path, [1]);
+        File.WriteAllBytes(pdfPath, [2]);
+        File.WriteAllBytes(exePath, [3]);
+        File.WriteAllBytes(batPath, [4]);
+
+        RunOnStaDispatcher(_ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            harness.FileSafety.OpenWithDefaultAppResult = true;
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                var items = coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(mp4Path, 1, now, false),
+                    new PersistedShelfEntry(pdfPath, 1, now.AddSeconds(1), false),
+                    new PersistedShelfEntry(exePath, 1, now.AddSeconds(2), false),
+                    new PersistedShelfEntry(batPath, 1, now.AddSeconds(3), false)
+                ], 4);
+
+                Assert.True(coordinator.OpenItemWithDefaultApp(items[0]));
+                Assert.True(coordinator.OpenItemWithDefaultApp(items[1]));
+                Assert.Equal([mp4Path, pdfPath], harness.FileSafety.OpenedDefaultAppPaths);
+
+                Assert.False(coordinator.OpenItemWithDefaultApp(items[2]));
+                Assert.Contains("出于安全考虑", coordinator.LastNotificationMessage);
+
+                UiStrings.SetLanguage(UiStrings.EnUs);
+                Assert.False(coordinator.OpenItemWithDefaultApp(items[3]));
+                Assert.Contains("Blocked for safety", coordinator.LastNotificationMessage);
+
+                // Blocked files must NEVER invoke IFileSafetyService.OpenWithDefaultApp.
+                Assert.Equal([mp4Path, pdfPath], harness.FileSafety.OpenedDefaultAppPaths);
+
+                // Missing/failed launch notifies user gently.
+                harness.FileSafety.OpenWithDefaultAppResult = false;
+                Assert.False(coordinator.OpenItemWithDefaultApp(items[0]));
+                Assert.Contains("Unable to open file", coordinator.LastNotificationMessage);
+            }
+            return Task.CompletedTask;
+        });
+    }
+
     private sealed class FakeHarness
     {
         public FakeImagePipeline ImagePipeline { get; } = new();
@@ -614,7 +815,12 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
     {
         public string? ShellPreviewResult { get; set; }
         public Func<string, ShellPreviewResult?>? ShellPreviewWithKindResolver { get; set; }
+        public Func<string, FileMediaMetadata?>? MediaMetadataResolver { get; set; }
+        public bool OpenWithDefaultAppResult { get; set; } = true;
         public List<string> ShellPreviewRequestedPaths { get; } = [];
+        public List<string> MediaMetadataRequestedPaths { get; } = [];
+        public List<string> OpenedDefaultAppPaths { get; } = [];
+        public List<string> RecycledPaths { get; } = [];
 
         public string? CaptureFileIdentity(string filePath) => "vol:" + Path.GetFileName(filePath);
 
@@ -634,7 +840,24 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
                 : new ShellPreviewResult(ShellPreviewResult, ShellPreviewKind.Icon));
         }
 
-        public Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<FileMediaMetadata?> TryExtractMediaMetadataAsync(string filePath, CancellationToken ct = default)
+        {
+            MediaMetadataRequestedPaths.Add(filePath);
+            return Task.FromResult(MediaMetadataResolver?.Invoke(filePath));
+        }
+
+        public bool OpenWithDefaultApp(string filePath)
+        {
+            OpenedDefaultAppPaths.Add(filePath);
+            return OpenWithDefaultAppResult;
+        }
+
+        public Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default)
+        {
+            RecycledPaths.Add(filePath);
+            return Task.FromResult(true);
+        }
+
         public Task<int> RunAutoRecycleSweepAsync(IEnumerable<ShelfItem> trackedItems, AppSettings settings, CancellationToken ct = default) => Task.FromResult(0);
         public void SetLaunchAtStartup(bool enabled, string executablePath) { }
         public void RevealInExplorer(string filePath) { }

@@ -446,4 +446,250 @@ public sealed class ShelfSessionTests : IDisposable
         Assert.True(SettingsWindow.IsSystemDownloadsDirectory(redirectedDownloads + Path.DirectorySeparatorChar, redirectedDownloads));
         Assert.False(SettingsWindow.IsSystemDownloadsDirectory(dedicatedLocalSend, redirectedDownloads));
     }
+
+    [Fact]
+    public void PhotoViewModel_MediaBadge_FormatsVideoDurationAndPdfPages_AndHidesWhileJustCopied()
+    {
+        var batch = new ShelfBatchViewModel(DateTimeOffset.UtcNow);
+        var video = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "clip.mp4"), 1024, DateTimeOffset.UtcNow, false));
+        var pdf = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "slides.pdf"), 2048, DateTimeOffset.UtcNow, false));
+        var notified = new List<string?>();
+        video.PropertyChanged += (_, e) => notified.Add(e.PropertyName);
+
+        Assert.Null(video.MediaBadgeText);
+        Assert.False(video.ShowMediaBadge);
+
+        video.ApplyMediaMetadata(new FileMediaMetadata(Duration: TimeSpan.FromSeconds(32)));
+        Assert.Equal("0:32", video.MediaBadgeText);
+        Assert.True(video.ShowMediaBadge);
+        Assert.Contains(nameof(PhotoViewModel.MediaBadgeText), notified);
+        Assert.Contains(nameof(PhotoViewModel.ShowMediaBadge), notified);
+
+        video.ApplyMediaMetadata(new FileMediaMetadata(Duration: new TimeSpan(0, 12, 5)));
+        Assert.Equal("12:05", video.MediaBadgeText);
+
+        video.ApplyMediaMetadata(new FileMediaMetadata(Duration: new TimeSpan(1, 5, 12)));
+        Assert.Equal("1:05:12", video.MediaBadgeText);
+
+        notified.Clear();
+        int version = video.BeginCopiedFeedback();
+        Assert.True(video.JustCopied);
+        Assert.False(video.ShowMediaBadge);
+        Assert.Contains(nameof(PhotoViewModel.ShowMediaBadge), notified);
+
+        video.EndCopiedFeedback(version);
+        Assert.False(video.JustCopied);
+        Assert.True(video.ShowMediaBadge);
+
+        UiStrings.SetLanguage(UiStrings.ZhCn);
+        pdf.ApplyMediaMetadata(new FileMediaMetadata(PageCount: 12));
+        Assert.Equal("12 页", pdf.MediaBadgeText);
+        Assert.True(pdf.ShowMediaBadge);
+
+        UiStrings.SetLanguage(UiStrings.EnUs);
+        Assert.Equal("12p", pdf.MediaBadgeText);
+    }
+
+    [Fact]
+    public void ShelfSession_CategoryFilter_HidesWhenSingleCategory_FiltersMixedBatches_AndResetsWhenEmpty()
+    {
+        var session = new ShelfSession();
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-3);
+
+        // Only images -> HasMultipleCategories must remain false.
+        session.Add(
+        [
+            new PersistedShelfEntry(Path.Combine(_tempDir, "p1.jpg"), 100, t0, false),
+            new PersistedShelfEntry(Path.Combine(_tempDir, "p2.heic"), 200, t0.AddSeconds(1), false)
+        ], windowSeconds: 4);
+
+        Assert.False(session.HasMultipleCategories);
+        Assert.Equal(2, session.TotalCount);
+        Assert.Equal(2, session.ImageCount);
+        Assert.Equal(0, session.VideoCount);
+
+        // Add mixed types in same batch and a separate batch.
+        var mixedAdded = session.Add(
+        [
+            new PersistedShelfEntry(Path.Combine(_tempDir, "v1.mp4"), 500, t0.AddSeconds(2), false),
+            new PersistedShelfEntry(Path.Combine(_tempDir, "d1.pdf"), 600, t0.AddSeconds(3), false),
+            new PersistedShelfEntry(Path.Combine(_tempDir, "a1.zip"), 700, t0.AddSeconds(20), false)
+        ], windowSeconds: 4);
+
+        Assert.True(session.HasMultipleCategories);
+        Assert.Equal(5, session.TotalCount);
+        Assert.Equal(2, session.ImageCount);
+        Assert.Equal(1, session.VideoCount);
+        Assert.Equal(1, session.DocumentCount);
+        Assert.Equal(1, session.OtherCount);
+
+        // Filter to Video -> only the batch with v1.mp4 appears, VisiblePhotos restricts Caption & CanDragAll.
+        session.SetFilter(ShelfFileCategory.Video);
+        Assert.Equal(ShelfFileCategory.Video, session.ActiveFilter);
+        var videoBatches = session.Rows.OfType<ShelfBatchViewModel>().ToList();
+        Assert.Single(videoBatches);
+        Assert.Single(videoBatches[0].VisiblePhotos);
+        Assert.Equal("v1.mp4", videoBatches[0].VisiblePhotos[0].Item.FileName);
+        Assert.False(videoBatches[0].CanDragAll);
+        Assert.Contains("1 项", videoBatches[0].Caption);
+
+        // Filter to Image -> batch has 2 images, so CanDragAll is true and Caption shows 2 photos.
+        session.SetFilter(ShelfFileCategory.Image);
+        var imageBatches = session.Rows.OfType<ShelfBatchViewModel>().ToList();
+        Assert.Single(imageBatches);
+        Assert.Equal(2, imageBatches[0].VisiblePhotos.Count);
+        Assert.True(imageBatches[0].CanDragAll);
+        Assert.Contains("2 张", imageBatches[0].Caption);
+
+        // Switch to Video and remove the last video -> filter auto-resets to All.
+        session.SetFilter(ShelfFileCategory.Video);
+        var videoItem = mixedAdded.Single(p => p.Item.FileName == "v1.mp4");
+        session.Remove([videoItem]);
+
+        Assert.Equal(ShelfFileCategory.All, session.ActiveFilter);
+        Assert.Equal(0, session.VideoCount);
+        Assert.Equal(2, session.Rows.OfType<ShelfBatchViewModel>().Count());
+        Assert.True(session.HasMultipleCategories);
+
+        // Remove remaining document and other -> only images left -> HasMultipleCategories becomes false.
+        session.Remove(session.Tracked.Where(p => p.Item.Category != ShelfFileCategory.Image).ToList());
+        Assert.Equal(ShelfFileCategory.All, session.ActiveFilter);
+        Assert.False(session.HasMultipleCategories);
+    }
+
+    [Fact]
+    public void ShelfSession_LivePhotoPairing_PairsBidirectionally_RespectsLimitsAndSetting_AndSplitsCleanly()
+    {
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-2);
+
+        // 1) HEIC first, then short MOV -> folds into single LIVE card.
+        var session1 = new ShelfSession();
+        string heic1 = Path.Combine(_tempDir, "IMG_1001.HEIC");
+        string mov1 = Path.Combine(_tempDir, "img_1001.mov");
+        session1.Add([new PersistedShelfEntry(heic1, 2_000_000, t0, false, FileLastWriteUtcTicks: 100, FileIdentityKey: "vol:still")], 4, groupLivePhotos: true);
+        var movAdded = session1.Add([new PersistedShelfEntry(mov1, 4_000_000, t0.AddSeconds(5), false, FileLastWriteUtcTicks: 200, FileIdentityKey: "vol:mov")], 4, groupLivePhotos: true, out bool mutated);
+
+        Assert.True(mutated);
+        Assert.Empty(movAdded);
+        Assert.Equal(1, session1.Count);
+        var live1 = session1.Tracked.Single();
+        Assert.True(live1.Item.IsLivePhoto);
+        Assert.Equal(mov1, live1.Item.LivePhotoVideoPath);
+        Assert.Equal(4_000_000, live1.Item.LivePhotoVideoSizeBytes);
+        Assert.Equal("vol:mov", live1.Item.LivePhotoVideoIdentityKey);
+        Assert.True(live1.ShowTopLeftFormatTag);
+        Assert.Equal("LIVE", live1.TopLeftTagText);
+        Assert.False(session1.HasMultipleCategories);
+
+        // Split restores standalone MOV card in same batch and prevents immediate re-pairing.
+        var splitMov = session1.SplitLivePhoto(live1);
+        Assert.NotNull(splitMov);
+        Assert.False(live1.Item.IsLivePhoto);
+        Assert.Equal("HEIC", live1.TopLeftTagText);
+        Assert.Equal(2, session1.Count);
+        Assert.Equal(live1.Batch, splitMov!.Batch);
+        Assert.True(session1.HasMultipleCategories);
+
+        // Re-adding MOV with newer timestamp must NOT re-pair because stem is in _splitLivePhotoStems.
+        session1.Add([new PersistedShelfEntry(mov1, 4_000_000, t0.AddSeconds(7), false)], 4, groupLivePhotos: true);
+        Assert.Equal(2, session1.Count);
+        Assert.False(live1.Item.IsLivePhoto);
+
+        // 2) MOV first, then HEIC -> folds into single LIVE card and preserves pin state.
+        var session2 = new ShelfSession();
+        string mov2 = Path.Combine(_tempDir, "IMG_2002.MOV");
+        string heic2 = Path.Combine(_tempDir, "IMG_2002.heic");
+        session2.Add([new PersistedShelfEntry(mov2, 3_500_000, t0, IsPinned: true, FileLastWriteUtcTicks: 300, FileIdentityKey: "vol:mov2")], 4, groupLivePhotos: true);
+        Assert.Equal(1, session2.Count);
+        var stillAdded = session2.Add([new PersistedShelfEntry(heic2, 1_800_000, t0.AddSeconds(8), IsPinned: false)], 4, groupLivePhotos: true);
+
+        Assert.Single(stillAdded);
+        Assert.Equal(1, session2.Count);
+        var live2 = session2.Tracked.Single();
+        Assert.Equal(heic2, live2.Item.OriginalPath);
+        Assert.True(live2.Item.IsLivePhoto);
+        Assert.Equal(mov2, live2.Item.LivePhotoVideoPath);
+        Assert.True(live2.Item.IsPinned);
+
+        // 3) MOV > 30 MB does NOT pair.
+        var sessionBig = new ShelfSession();
+        sessionBig.Add(
+        [
+            new PersistedShelfEntry(Path.Combine(_tempDir, "BIG_01.HEIC"), 2_000_000, t0, false),
+            new PersistedShelfEntry(Path.Combine(_tempDir, "BIG_01.MOV"), 31L * 1024 * 1024, t0.AddSeconds(1), false)
+        ], 4, groupLivePhotos: true);
+        Assert.Equal(2, sessionBig.Count);
+        Assert.DoesNotContain(sessionBig.Tracked, p => p.Item.IsLivePhoto);
+
+        // 4) Arrival gap > 15s does NOT pair.
+        var sessionFar = new ShelfSession();
+        sessionFar.Add(
+        [
+            new PersistedShelfEntry(Path.Combine(_tempDir, "FAR_01.HEIC"), 2_000_000, t0, false),
+            new PersistedShelfEntry(Path.Combine(_tempDir, "FAR_01.MOV"), 3_000_000, t0.AddSeconds(16), false)
+        ], 4, groupLivePhotos: true);
+        Assert.Equal(2, sessionFar.Count);
+        Assert.DoesNotContain(sessionFar.Tracked, p => p.Item.IsLivePhoto);
+
+        // 5) groupLivePhotos == false does NOT pair.
+        var sessionDisabled = new ShelfSession();
+        sessionDisabled.Add(
+        [
+            new PersistedShelfEntry(Path.Combine(_tempDir, "OFF_01.HEIC"), 2_000_000, t0, false),
+            new PersistedShelfEntry(Path.Combine(_tempDir, "OFF_01.MOV"), 3_000_000, t0.AddSeconds(1), false)
+        ], 4, groupLivePhotos: false);
+        Assert.Equal(2, sessionDisabled.Count);
+        Assert.DoesNotContain(sessionDisabled.Tracked, p => p.Item.IsLivePhoto);
+    }
+
+    [Fact]
+    public void SnapshotPersistence_RoundTripsLivePhotoMetadata_AndLoadsLegacyJson()
+    {
+        var session = new ShelfSession();
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-1);
+        string heic = Path.Combine(_tempDir, "LIVE_99.HEIC");
+        string mov = Path.Combine(_tempDir, "LIVE_99.MOV");
+        session.Add(
+        [
+            new PersistedShelfEntry(heic, 2000, t0, false, FileLastWriteUtcTicks: 111, FileIdentityKey: "vol:h"),
+            new PersistedShelfEntry(mov, 5000, t0.AddSeconds(1), false, FileLastWriteUtcTicks: 222, FileIdentityKey: "vol:m")
+        ], 4, groupLivePhotos: true);
+
+        string snapshotPath = Path.Combine(_tempDir, "live_session.json");
+        Assert.True(ShelfSession.SaveSnapshotFile(snapshotPath, session.ExportSnapshot()));
+
+        var loaded = ShelfSession.LoadSnapshotFile(snapshotPath);
+        Assert.Equal(SnapshotLoadStatus.Loaded, loaded.Status);
+        var entry = Assert.Single(loaded.Entries);
+        Assert.Equal(mov, entry.LivePhotoVideoPath);
+        Assert.Equal(5000, entry.LivePhotoVideoSizeBytes);
+        Assert.Equal(222, entry.LivePhotoVideoLastWriteUtcTicks);
+        Assert.Equal("vol:m", entry.LivePhotoVideoIdentityKey);
+
+        // Legacy v1.0.0 JSON without LivePhotoVideo* properties must still deserialize cleanly.
+        string legacyPath = Path.Combine(_tempDir, "legacy_session.json");
+        File.WriteAllText(legacyPath,
+            $$"""[{"OriginalPath":{{System.Text.Json.JsonSerializer.Serialize(heic)}},"FileSizeBytes":2000,"ArrivedAt":"2026-04-01T12:00:00+00:00","IsPinned":false,"DismissedFromShelf":false,"FileLastWriteUtcTicks":111,"FileIdentityKey":"vol:h"}]""");
+
+        var legacyLoaded = ShelfSession.LoadSnapshotFile(legacyPath);
+        Assert.Equal(SnapshotLoadStatus.Loaded, legacyLoaded.Status);
+        var legacyEntry = Assert.Single(legacyLoaded.Entries);
+        Assert.Null(legacyEntry.LivePhotoVideoPath);
+        Assert.Equal(0, legacyEntry.LivePhotoVideoSizeBytes);
+    }
+
+    [Fact]
+    public void PhotoViewModel_CanOpenPreview_AllowsMediaAndBlocksExecutables()
+    {
+        var batch = new ShelfBatchViewModel(DateTimeOffset.UtcNow);
+        var mp4 = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "demo.mp4"), 100, DateTimeOffset.UtcNow, false));
+        var pdf = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "doc.pdf"), 100, DateTimeOffset.UtcNow, false));
+        var exe = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "installer.exe"), 100, DateTimeOffset.UtcNow, false));
+        var bat = new PhotoViewModel(batch, new PersistedShelfEntry(Path.Combine(_tempDir, "run.bat"), 100, DateTimeOffset.UtcNow, false));
+
+        Assert.True(mp4.CanOpenPreview);
+        Assert.True(pdf.CanOpenPreview);
+        Assert.False(exe.CanOpenPreview);
+        Assert.False(bat.CanOpenPreview);
+    }
 }
