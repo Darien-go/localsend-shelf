@@ -125,7 +125,85 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
     internal TimeSpan JustCopiedFeedbackDuration { get; set; } = TimeSpan.FromMilliseconds(1200);
     internal ShelfSession Session => _session;
+    internal IReadOnlyDictionary<string, ShelfItem> HiddenRecycleItems => _hiddenRecycleItems;
+    internal string? LastNotificationMessage { get; private set; }
     internal void SaveSettings(AppSettings next, string path) => Save(next, path);
+
+    private void NotifyShelf(string message)
+    {
+        LastNotificationMessage = message;
+        _shelf?.Notify(message);
+    }
+
+    internal void SetCategoryFilter(ShelfFileCategory category)
+    {
+        _session.SetFilter(category);
+        Refresh();
+    }
+
+    internal bool OpenItemWithDefaultApp(PhotoViewModel photo) =>
+        OpenPathWithDefaultApp(photo.Item.OriginalPath);
+
+    internal bool OpenPathWithDefaultApp(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !AppConstants.IsSafeToOpenWithDefaultApp(path))
+        {
+            NotifyShelf(UiStrings.T(
+                "出于安全考虑，不支持直接运行此类文件",
+                "Blocked for safety: executable files cannot be opened directly"));
+            return false;
+        }
+
+        bool opened = false;
+        try
+        {
+            opened = _fileSafetyService.OpenWithDefaultApp(path);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("默认应用打开文件失败：{0}", ex.Message);
+            opened = false;
+        }
+
+        if (!opened)
+        {
+            NotifyShelf(UiStrings.T(
+                "无法打开该文件，可能已被移走",
+                "Unable to open file (it may have been moved)"));
+        }
+
+        return opened;
+    }
+
+    internal async Task CopyLiveVideo(PhotoViewModel photo)
+    {
+        if (!photo.Item.IsLivePhoto || string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath))
+            return;
+
+        string videoPath = photo.Item.LivePhotoVideoPath;
+        if (!File.Exists(videoPath))
+        {
+            NotifyShelf(UiStrings.T("实况视频文件已不在原位置", "Live Video file is no longer available"));
+            return;
+        }
+
+        var token = _lifetime.Token;
+        await _clipboardService.CopyFilesAsync([videoPath], token);
+        TriggerJustCopiedFeedback(photo);
+        NotifyShelf(UiStrings.T("已复制实况视频 (.MOV)", "Copied Live Video (.MOV)"));
+    }
+
+    internal void SplitLivePhoto(PhotoViewModel photo)
+    {
+        var movCard = _session.SplitLivePhoto(photo);
+        if (movCard == null) return;
+
+        _hiddenRecycleItems.Remove(movCard.Item.OriginalPath);
+        PersistSessionSnapshot();
+        Refresh();
+        RunBackground(async token => await _jobs.Writer.WriteAsync(movCard, token));
+        NotifyShelf(UiStrings.T("已展开实况视频为独立卡片", "Split Live Photo into separate cards"));
+    }
 
     public void Start()
     {
@@ -230,28 +308,54 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         var visibleEntries = new List<PersistedShelfEntry>();
         if (clearHiddenBeforeLoad) _hiddenRecycleItems.Clear();
 
-        foreach (var entry in saved)
+        foreach (var rawEntry in saved)
         {
-            if (entry is null
-                || !AppConstants.IsSupportedShelfFile(entry.OriginalPath, _settings.IncludeNonImageFiles)
-                || !File.Exists(entry.OriginalPath))
+            if (rawEntry is null
+                || !AppConstants.IsSupportedShelfFile(rawEntry.OriginalPath, _settings.IncludeNonImageFiles)
+                || !File.Exists(rawEntry.OriginalPath))
                 continue;
-            if (!InActiveDirectory(entry.OriginalPath)) continue;
+            if (!InActiveDirectory(rawEntry.OriginalPath)) continue;
+
+            var entry = rawEntry;
+            if (!string.IsNullOrWhiteSpace(entry.LivePhotoVideoPath) && !File.Exists(entry.LivePhotoVideoPath))
+            {
+                entry = entry with
+                {
+                    LivePhotoVideoPath = null,
+                    LivePhotoVideoSizeBytes = 0,
+                    LivePhotoVideoLastWriteUtcTicks = 0,
+                    LivePhotoVideoIdentityKey = null
+                };
+            }
 
             bool expiredForView = _settings.EnableAutoDismissFromShelf && !entry.IsPinned && (now - entry.ArrivedAt) >= maxAge;
             if (entry.IsPinned || (!entry.DismissedFromShelf && !expiredForView))
             {
                 visibleEntries.Add(entry);
             }
-            else if (recycleActive && HasFileIdentity(entry.FileIdentityKey, entry.FileLastWriteUtcTicks))
+            else if (recycleActive)
             {
-                _hiddenRecycleItems[entry.OriginalPath] = entry.ToItem("hidden");
+                if (HasFileIdentity(entry.FileIdentityKey, entry.FileLastWriteUtcTicks))
+                    _hiddenRecycleItems[entry.OriginalPath] = entry.ToItem("hidden");
+
+                if (!string.IsNullOrWhiteSpace(entry.LivePhotoVideoPath)
+                    && InActiveDirectory(entry.LivePhotoVideoPath)
+                    && HasFileIdentity(entry.LivePhotoVideoIdentityKey, entry.LivePhotoVideoLastWriteUtcTicks))
+                {
+                    var companion = CreateLivePhotoCompanionItem(entry.ToItem("hidden"), "hidden");
+                    if (companion != null)
+                        _hiddenRecycleItems[companion.OriginalPath] = companion;
+                }
             }
         }
 
-        var restored = _session.Add(visibleEntries, _settings.BatchWindowSeconds);
+        var restored = _session.Add(visibleEntries, _settings.BatchWindowSeconds, _settings.GroupLivePhotos);
         foreach (var tracked in _session.Tracked)
+        {
             _hiddenRecycleItems.Remove(tracked.Item.OriginalPath);
+            if (tracked.Item.IsLivePhoto && !string.IsNullOrWhiteSpace(tracked.Item.LivePhotoVideoPath))
+                _hiddenRecycleItems.Remove(tracked.Item.LivePhotoVideoPath);
+        }
         _sessionLoadedForActiveDirectory = true;
 
         if (clearHiddenBeforeLoad && restored.Count + _hiddenRecycleItems.Count != saved.Count)
@@ -269,6 +373,26 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
 
     private static bool HasFileIdentity(string? key, long ticks) =>
         !string.IsNullOrWhiteSpace(key) && ticks > 0;
+
+    private static ShelfItem? CreateLivePhotoCompanionItem(ShelfItem item, string batchId)
+    {
+        if (!item.IsLivePhoto || string.IsNullOrWhiteSpace(item.LivePhotoVideoPath))
+            return null;
+
+        return new ShelfItem
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            BatchId = batchId,
+            OriginalPath = item.LivePhotoVideoPath,
+            FileName = Path.GetFileName(item.LivePhotoVideoPath),
+            Extension = Path.GetExtension(item.LivePhotoVideoPath).ToLowerInvariant(),
+            FileSizeBytes = item.LivePhotoVideoSizeBytes,
+            ArrivedAt = item.ArrivedAt,
+            IsPinned = item.IsPinned,
+            FileLastWriteUtcTicks = item.LivePhotoVideoLastWriteUtcTicks,
+            FileIdentityKey = item.LivePhotoVideoIdentityKey
+        };
+    }
 
     private PersistedShelfEntry CaptureArrival(FileArrivedEventArgs file)
     {
@@ -316,19 +440,51 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         });
     }
 
-    private bool FlushSessionSnapshotSynchronously(IReadOnlySet<string>? excludedPaths = null)
+    private bool FlushSessionSnapshotSynchronously(
+        IReadOnlySet<string>? excludedPaths = null,
+        IReadOnlyDictionary<string, ShelfItem>? addedHiddenItems = null)
     {
         if (_directory == null || !_sessionLoadedForActiveDirectory) return false;
         // Invalidate queued writes even if the synchronous replacement fails.
         Interlocked.Increment(ref _sessionVersion);
         try
         {
-            var snapshot = _session.ExportSnapshot(_hiddenRecycleItems.Values);
+            var visibleEntries = _session.Tracked
+                .Where(p => excludedPaths == null || !excludedPaths.Contains(p.Item.OriginalPath))
+                .OrderBy(p => p.Item.ArrivedAt)
+                .Select(p => PersistedShelfEntry.FromItem(p.Item, dismissed: false))
+                .ToList();
+
+            var visiblePaths = visibleEntries
+                .Select(e => e.OriginalPath)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in visibleEntries)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.LivePhotoVideoPath))
+                    visiblePaths.Add(entry.LivePhotoVideoPath);
+            }
+
+            var mergedHidden = new Dictionary<string, ShelfItem>(_hiddenRecycleItems, StringComparer.OrdinalIgnoreCase);
             if (excludedPaths != null)
-                snapshot = snapshot.Where(entry => !excludedPaths.Contains(entry.OriginalPath)).ToArray();
+            {
+                foreach (var path in excludedPaths)
+                    mergedHidden.Remove(path);
+            }
+            if (addedHiddenItems != null)
+            {
+                foreach (var kv in addedHiddenItems)
+                    mergedHidden[kv.Key] = kv.Value;
+            }
+
+            foreach (var item in mergedHidden.Values)
+            {
+                if (!visiblePaths.Contains(item.OriginalPath))
+                    visibleEntries.Add(PersistedShelfEntry.FromItem(item, dismissed: true));
+            }
+
             lock (_sessionWriteLock)
             {
-                return ShelfSession.SaveSnapshotFile(_sessionFilePath, snapshot);
+                return ShelfSession.SaveSnapshotFile(_sessionFilePath, visibleEntries);
             }
         }
         catch (Exception ex)
@@ -353,9 +509,23 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         if (keepForRecycle)
         {
             foreach (var photo in expired)
-                if (!photo.Item.IsPinned && InActiveDirectory(photo.Item.OriginalPath) &&
+            {
+                if (photo.Item.IsPinned) continue;
+
+                if (InActiveDirectory(photo.Item.OriginalPath) &&
                     HasFileIdentity(photo.Item.FileIdentityKey, photo.Item.FileLastWriteUtcTicks))
                     _hiddenRecycleItems[photo.Item.OriginalPath] = photo.Item;
+
+                if (photo.Item.IsLivePhoto &&
+                    !string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath) &&
+                    InActiveDirectory(photo.Item.LivePhotoVideoPath) &&
+                    HasFileIdentity(photo.Item.LivePhotoVideoIdentityKey, photo.Item.LivePhotoVideoLastWriteUtcTicks))
+                {
+                    var companion = CreateLivePhotoCompanionItem(photo.Item, "hidden");
+                    if (companion != null)
+                        _hiddenRecycleItems[companion.OriginalPath] = companion;
+                }
+            }
         }
 
         _session.Remove(expired);
@@ -732,14 +902,22 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                 _sweep?.Cancel(); // A new arrival may reuse a path from the sweep snapshot.
                 if (!_sessionLoadedForActiveDirectory)
                     TryRecoverSessionForActiveDirectory(out _);
-                var added = _session.Add(files.Where(f => InActiveDirectory(f.OriginalPath)), _settings.BatchWindowSeconds);
-                if (added.Count != 0)
+                var eligible = files.Where(f => InActiveDirectory(f.OriginalPath)).ToList();
+                var added = _session.Add(eligible, _settings.BatchWindowSeconds, _settings.GroupLivePhotos, out bool mutated);
+                if (mutated)
                 {
+                    foreach (var entry in eligible)
+                        _hiddenRecycleItems.Remove(entry.OriginalPath);
                     foreach (var photo in added)
+                    {
                         _hiddenRecycleItems.Remove(photo.Item.OriginalPath);
+                        if (photo.Item.IsLivePhoto && !string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath))
+                            _hiddenRecycleItems.Remove(photo.Item.LivePhotoVideoPath);
+                    }
                     PersistSessionSnapshot();
                     Refresh();
-                    if (_settings.AutoPopupOnArrival &&
+                    if (added.Count != 0 &&
+                        _settings.AutoPopupOnArrival &&
                         (!_settings.SuppressPopupInFullscreen || !_windowIntegration.IsFullscreenAppActive()))
                         ShowShelfNoActivate();
                 }
@@ -795,6 +973,20 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                 }
 
                 await _updates.Writer.WriteAsync(() => photo.SetFilePreview(previewPath, preview, previewKind), token);
+
+                if (AppConstants.IsVideoExtension(photo.Item.Extension) || AppConstants.IsPdfExtension(photo.Item.Extension))
+                {
+                    try
+                    {
+                        var metadata = await _fileSafetyService.TryExtractMediaMetadataAsync(photo.Item.OriginalPath, token);
+                        if (metadata != null)
+                            await _updates.Writer.WriteAsync(() => photo.ApplyMediaMetadata(metadata), token);
+                    }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        Trace.TraceWarning("提取媒体元信息失败：{0}", ex.Message);
+                    }
+                }
                 continue;
             }
 
@@ -894,14 +1086,14 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         {
             await _clipboardService.CopyFilesAsync([photo.Item.OriginalPath], token);
             TriggerJustCopiedFeedback(photo);
-            _shelf?.Notify(UiStrings.T("已复制文件", "File copied"));
+            NotifyShelf(UiStrings.T("已复制文件", "File copied"));
             return;
         }
 
         string path = await Task.Run(() => Compatible(photo, token), token);
         await _clipboardService.CopyImageFromFileAsync(path, token);
         TriggerJustCopiedFeedback(photo);
-        _shelf?.Notify(UiStrings.T("已复制，可直接粘贴到微信 / AI / 网页", "Copied — paste directly into chat / AI / web"));
+        NotifyShelf(UiStrings.T("已复制，可直接粘贴到微信 / AI / 网页", "Copied — paste directly into chat / AI / web"));
     }
 
     private void TriggerJustCopiedFeedback(PhotoViewModel photo)
@@ -968,58 +1160,115 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             }
             selected = selected.Where(_session.Contains).ToArray();
             if (selected.Length == 0) return;
-            var paths = selected.Select(p => p.Item.OriginalPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            // Commit the proposed snapshot before changing rows or revoking in-memory eligibility.
-            if (!FlushSessionSnapshotSynchronously(paths))
+            var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var addedHidden = new Dictionary<string, ShelfItem>(StringComparer.OrdinalIgnoreCase);
+            bool recycleActive = IsAutoRecycleActive(_settings);
+            foreach (var photo in selected)
             {
-                _shelf?.Notify(UiStrings.T("本地记录保存失败，移出未生效，请重试", "Failed to save history; remove did not take effect."));
+                paths.Add(photo.Item.OriginalPath);
+                if (photo.Item.IsLivePhoto && !string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath))
+                    paths.Add(photo.Item.LivePhotoVideoPath);
+
+                if (recycleActive && photo.Item.IsLivePhoto && !photo.Item.IsPinned)
+                {
+                    if (InActiveDirectory(photo.Item.OriginalPath) &&
+                        HasFileIdentity(photo.Item.FileIdentityKey, photo.Item.FileLastWriteUtcTicks))
+                        addedHidden[photo.Item.OriginalPath] = photo.Item;
+
+                    if (!string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath) &&
+                        InActiveDirectory(photo.Item.LivePhotoVideoPath) &&
+                        HasFileIdentity(photo.Item.LivePhotoVideoIdentityKey, photo.Item.LivePhotoVideoLastWriteUtcTicks))
+                    {
+                        var companion = CreateLivePhotoCompanionItem(photo.Item, "hidden");
+                        if (companion != null)
+                            addedHidden[companion.OriginalPath] = companion;
+                    }
+                }
+            }
+
+            // Commit the proposed snapshot before changing rows or revoking in-memory eligibility.
+            if (!FlushSessionSnapshotSynchronously(paths, addedHidden.Count > 0 ? addedHidden : null))
+            {
+                NotifyShelf(UiStrings.T("本地记录保存失败，移出未生效，请重试", "Failed to save history; remove did not take effect."));
                 return;
             }
             foreach (var path in paths) _hiddenRecycleItems.Remove(path);
+            foreach (var kv in addedHidden) _hiddenRecycleItems[kv.Key] = kv.Value;
             _session.Remove(selected);
             Refresh();
-            _shelf?.Notify(UiStrings.T("已移出架子，原文件保留在接收文件夹", "Removed from shelf — original files kept"));
+            NotifyShelf(UiStrings.T("已移出架子，原文件保留在接收文件夹", "Removed from shelf — original files kept"));
             return;
         }
         var token = _lifetime.Token;
         var removed = new List<PhotoViewModel>();
         int recycledCount = 0;
         int alreadyGoneCount = 0;
+        bool partialFailure = false;
         foreach (var photo in photos)
         {
             if (!_session.Contains(photo)) continue;
-            if (!File.Exists(photo.Item.OriginalPath))
+            bool stillExists = File.Exists(photo.Item.OriginalPath);
+            string? companionPath = photo.Item.IsLivePhoto ? photo.Item.LivePhotoVideoPath : null;
+            bool companionExists = !string.IsNullOrWhiteSpace(companionPath) && File.Exists(companionPath);
+
+            if (!stillExists && !companionExists)
             {
                 removed.Add(photo);
                 alreadyGoneCount++;
                 continue;
             }
+
+            bool stillOk = !stillExists;
+            bool companionOk = !companionExists;
+            bool anyRecycled = false;
             try
             {
-                if (await _fileSafetyService.MoveToRecycleBinAsync(photo.Item.OriginalPath, token))
+                if (stillExists)
                 {
-                    removed.Add(photo);
-                    recycledCount++;
+                    stillOk = await _fileSafetyService.MoveToRecycleBinAsync(photo.Item.OriginalPath, token);
+                    anyRecycled |= stillOk;
+                }
+                if (companionExists && companionPath != null)
+                {
+                    companionOk = await _fileSafetyService.MoveToRecycleBinAsync(companionPath, token);
+                    anyRecycled |= companionOk;
                 }
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             { Trace.TraceWarning("回收失败：{0}", ex.Message); }
+
+            if (stillOk && companionOk)
+            {
+                removed.Add(photo);
+                if (anyRecycled) recycledCount++;
+                else alreadyGoneCount++;
+            }
+            else if (stillOk && !companionOk)
+            {
+                removed.Add(photo);
+                if (anyRecycled) recycledCount++;
+                partialFailure = true;
+            }
         }
         foreach (var photo in removed)
+        {
             _hiddenRecycleItems.Remove(photo.Item.OriginalPath);
+            if (photo.Item.IsLivePhoto && !string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath))
+                _hiddenRecycleItems.Remove(photo.Item.LivePhotoVideoPath);
+        }
         _session.Remove(removed);
         PersistSessionSnapshot();
         string message;
-        if (removed.Count == photos.Length && alreadyGoneCount == 0)
+        if (!partialFailure && removed.Count == photos.Length && alreadyGoneCount == 0)
             message = UiStrings.T("已移入 Windows 回收站", "Moved to Windows Recycle Bin");
-        else if (removed.Count == photos.Length && recycledCount == 0)
+        else if (!partialFailure && removed.Count == photos.Length && recycledCount == 0)
             message = UiStrings.T("原文件已不在原位置（可能被其他工具移走），已从架子移出", "Original files were already moved — removed from shelf");
-        else if (removed.Count == photos.Length)
+        else if (!partialFailure && removed.Count == photos.Length)
             message = UiStrings.T($"已将 {recycledCount} 项移入回收站，其余原文件已不在原位置", $"Recycled {recycledCount} item(s); others were already moved");
         else
             message = UiStrings.T("部分原文件正被占用或无法移入回收站，已保留", "Some files are in use and could not be recycled");
         Refresh();
-        _shelf?.Notify(message);
+        NotifyShelf(message);
     }
 
     private async Task Maintenance(CancellationToken token)
@@ -1059,7 +1308,12 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                     return (vis, hid, IsAutoRecycleActive(settings));
                 }, DispatcherPriority.Background, token);
                 if (!active || sweep.IsCancellationRequested) continue;
-                var items = visibleSnapshot.Select(p => p.Item).Concat(hiddenSnapshot).ToArray();
+                var visibleCompanions = visibleSnapshot
+                    .Where(p => p.Item.IsLivePhoto && (p.Item.IsPinned ||
+                        HasFileIdentity(p.Item.LivePhotoVideoIdentityKey, p.Item.LivePhotoVideoLastWriteUtcTicks)))
+                    .Select(p => CreateLivePhotoCompanionItem(p.Item, p.Batch.Id))
+                    .OfType<ShelfItem>();
+                var items = visibleSnapshot.Select(p => p.Item).Concat(visibleCompanions).Concat(hiddenSnapshot).ToArray();
                 if (items.Length == 0) continue;
                 if (await _fileSafetyService.RunAutoRecycleSweepAsync(items, settings, sweep.Token) > 0)
                 {

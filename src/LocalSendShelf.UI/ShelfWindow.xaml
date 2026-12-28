@@ -59,6 +59,14 @@
                         <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}"
                                      Opened="MenuOpening" Closed="MenuClosing">
                             <MenuItem Header="{Binding MenuCopyHeader}" Click="CopyClick"/>
+                            <MenuItem Header="{Binding MenuOpenPreviewHeader}" Click="PreviewClick"
+                                      Visibility="{Binding CanOpenPreview, Converter={StaticResource VisibleIf}}"/>
+                            <MenuItem Header="{Binding MenuCopyLiveVideoHeader}" Click="CopyLiveVideoClick"
+                                      Visibility="{Binding Item.IsLivePhoto, Converter={StaticResource VisibleIf}}"/>
+                            <MenuItem Header="{Binding MenuPlayLiveVideoHeader}" Click="PlayLiveVideoClick"
+                                      Visibility="{Binding Item.IsLivePhoto, Converter={StaticResource VisibleIf}}"/>
+                            <MenuItem Header="{Binding MenuSplitLivePhotoHeader}" Click="SplitLivePhotoClick"
+                                      Visibility="{Binding Item.IsLivePhoto, Converter={StaticResource VisibleIf}}"/>
                             <MenuItem Header="{Binding MenuPinHeader}" Click="PinClick"/>
                             <MenuItem Header="{Binding MenuRevealHeader}" Click="RevealClick"/>
                             <MenuItem Header="{Binding MenuRemoveHeader}" Click="RemoveClick"/>
@@ -92,16 +100,15 @@
                                     </Border.Background>
                                 </Border>
 
-                                <!-- Centered 28x28 play overlay for video thumbnails -->
-                                <Border Width="28" Height="28" CornerRadius="14"
-                                        Background="{DynamicResource PlayOverlayBg}"
+                                <!-- Centered 28x28 clickable play overlay for video thumbnails -->
+                                <Button Style="{StaticResource VideoPlayOverlayButton}"
                                         HorizontalAlignment="Center" VerticalAlignment="Center"
-                                        IsHitTestVisible="False"
+                                        ToolTip="{Binding PlayVideoTooltip}" Click="PreviewClick"
                                         Visibility="{Binding ShowVideoPlayOverlay, Converter={StaticResource VisibleIf}}">
                                     <TextBlock Text="&#xE768;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
                                                FontSize="11" Foreground="White" Margin="2,0,0,0"
                                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                </Border>
+                                </Button>
 
                                 <!-- Non-image system Icon card on elevated neutral surface (48x48 icon + 10px extension) -->
                                 <Border Background="{DynamicResource SurfaceElevated}" CornerRadius="9,9,0,0"
@@ -146,6 +153,9 @@
                                 <!-- Top-right compact micro-actions shown only on hover -->
                                 <StackPanel x:Name="HoverTools" Orientation="Horizontal" HorizontalAlignment="Right"
                                             VerticalAlignment="Top" Margin="6" Visibility="Collapsed">
+                                    <Button Style="{StaticResource CardMicroIcon}" Content="&#xE8A7;" Click="PreviewClick"
+                                            Margin="0,0,3,0" ToolTip="{Binding PreviewTooltip}"
+                                            Visibility="{Binding CanOpenPreview, Converter={StaticResource VisibleIf}}"/>
                                     <ToggleButton Style="{StaticResource CardMicroPin}" Content="&#xE718;" Click="PinClick"
                                                   IsChecked="{Binding Item.IsPinned, Mode=OneWay}" Margin="0,0,3,0"
                                                   ToolTip="{Binding PinTooltip}"/>
@@ -154,6 +164,15 @@
                                     <Button Style="{StaticResource CardMicroDanger}" Content="&#xE74D;" Click="RecycleClick"
                                             ToolTip="{Binding RecycleTooltip}"/>
                                 </StackPanel>
+
+                                <!-- Bottom-right video duration / PDF page count badge -->
+                                <Border Background="{DynamicResource TagBg}" CornerRadius="5" Padding="5,1.5"
+                                        Margin="6" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                        IsHitTestVisible="False"
+                                        Visibility="{Binding ShowMediaBadge, Converter={StaticResource VisibleIf}}">
+                                    <TextBlock Text="{Binding MediaBadgeText}" FontSize="10" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource Ink}"/>
+                                </Border>
 
                                 <!-- Bottom-right in-place "✓ Copied" feedback capsule -->
                                 <Border Background="{DynamicResource CopiedPillBg}" CornerRadius="6" Padding="7,3"
@@ -262,6 +281,20 @@
                 <TextBlock x:Name="SubtitleLabel"
                            Foreground="{DynamicResource Muted}" FontSize="11" Margin="0,5,0,0"
                            TextTrimming="CharacterEllipsis"/>
+
+                <!-- Smart category filter pills (shown only when mixed file types exist) -->
+                <WrapPanel x:Name="FilterBar" Orientation="Horizontal" Margin="0,7,0,0" Visibility="Collapsed">
+                    <Button x:Name="FilterAllButton" Style="{StaticResource FilterPillActive}" Tag="All"
+                            Click="FilterClick" Margin="0,0,5,2"/>
+                    <Button x:Name="FilterImageButton" Style="{StaticResource FilterPill}" Tag="Image"
+                            Click="FilterClick" Margin="0,0,5,2"/>
+                    <Button x:Name="FilterVideoButton" Style="{StaticResource FilterPill}" Tag="Video"
+                            Click="FilterClick" Margin="0,0,5,2"/>
+                    <Button x:Name="FilterDocumentButton" Style="{StaticResource FilterPill}" Tag="Document"
+                            Click="FilterClick" Margin="0,0,5,2"/>
+                    <Button x:Name="FilterOtherButton" Style="{StaticResource FilterPill}" Tag="Other"
+                            Click="FilterClick" Margin="0,0,0,2"/>
+                </WrapPanel>
             </StackPanel>
 
             <!-- Row 1: Scrollable virtualized grid (12 + 4 card margin = 16px) + Empty state + Dark Toast -->

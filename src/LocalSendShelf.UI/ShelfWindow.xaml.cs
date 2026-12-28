@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -8,6 +9,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using LocalSendShelf.Core.Abstractions;
 using LocalSendShelf.Core.Localization;
+using LocalSendShelf.Core.Models;
 
 namespace LocalSendShelf.UI;
 
@@ -75,6 +77,32 @@ public partial class ShelfWindow : Window
             "Click to copy (Ctrl+V) · Drag directly into apps");
         FolderButton.Content = UiStrings.T("打开接收文件夹", "Open receive folder");
         UpdateEmptyButtons(_hasDirectory);
+        UpdateFilterBar();
+    }
+
+    private void UpdateFilterBar()
+    {
+        var session = _shell.Session;
+        bool show = session.HasMultipleCategories;
+        FilterBar.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show) return;
+
+        var activeStyle = (Style)FindResource("FilterPillActive");
+        var normalStyle = (Style)FindResource("FilterPill");
+
+        void Configure(Button button, ShelfFileCategory category, int count, string label, bool alwaysVisible = false)
+        {
+            bool visible = alwaysVisible || count > 0 || session.ActiveFilter == category;
+            button.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            button.Content = $"{label} {count}";
+            button.Style = session.ActiveFilter == category ? activeStyle : normalStyle;
+        }
+
+        Configure(FilterAllButton, ShelfFileCategory.All, session.TotalCount, UiStrings.T("全部", "All"), alwaysVisible: true);
+        Configure(FilterImageButton, ShelfFileCategory.Image, session.ImageCount, UiStrings.T("图片", "Photos"));
+        Configure(FilterVideoButton, ShelfFileCategory.Video, session.VideoCount, UiStrings.T("视频", "Videos"));
+        Configure(FilterDocumentButton, ShelfFileCategory.Document, session.DocumentCount, UiStrings.T("文档", "Docs"));
+        Configure(FilterOtherButton, ShelfFileCategory.Other, session.OtherCount, UiStrings.T("其他", "Other"));
     }
 
     private void UpdateEmptyButtons(bool hasDirectory)
@@ -261,6 +289,7 @@ public partial class ShelfWindow : Window
         PolicyLabel.ToolTip = policyTooltip;
         HeaderFolderButton.IsEnabled = directory != null;
         UpdateEmptyButtons(directory != null);
+        UpdateFilterBar();
 
         double targetHeight = count == 0 ? EmptyHeight : DefaultHeight;
         if (Math.Abs(Height - targetHeight) > 0.5)
@@ -385,9 +414,16 @@ public partial class ShelfWindow : Window
     private static PhotoViewModel[] Selection(object sender) => ((FrameworkElement)sender).DataContext switch
     {
         PhotoViewModel photo => [photo],
-        ShelfBatchViewModel batch => batch.Photos.ToArray(),
+        ShelfBatchViewModel batch => batch.VisiblePhotos.ToArray(),
         _ => []
     };
+
+    private void FilterClick(object sender, RoutedEventArgs e)
+    {
+        _lastActive = Environment.TickCount64;
+        if (sender is Button { Tag: string tag } && Enum.TryParse<ShelfFileCategory>(tag, out var category))
+            _shell.SetCategoryFilter(category);
+    }
 
     // Batch drag-all handle (drag only)
     private void BeginDrag(object sender, MouseButtonEventArgs e)
@@ -525,5 +561,29 @@ public partial class ShelfWindow : Window
     {
         try { _shell.Reveal(Selection(sender).Single()); }
         catch (Exception) { Notify(UiStrings.T("无法定位原文件，请检查接收文件夹", "Unable to locate file in Explorer")); }
+    }
+
+    private void PreviewClick(object sender, RoutedEventArgs e)
+    {
+        _lastActive = Environment.TickCount64;
+        _shell.OpenItemWithDefaultApp(Selection(sender).Single());
+    }
+
+    private async void CopyLiveVideoClick(object sender, RoutedEventArgs e) =>
+        await Run(() => _shell.CopyLiveVideo(Selection(sender).Single()),
+            UiStrings.T("复制实况视频失败，请稍后重试", "Failed to copy Live Video. Please try again."));
+
+    private void PlayLiveVideoClick(object sender, RoutedEventArgs e)
+    {
+        _lastActive = Environment.TickCount64;
+        var photo = Selection(sender).Single();
+        if (!string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath))
+            _shell.OpenPathWithDefaultApp(photo.Item.LivePhotoVideoPath);
+    }
+
+    private void SplitLivePhotoClick(object sender, RoutedEventArgs e)
+    {
+        _lastActive = Environment.TickCount64;
+        _shell.SplitLivePhoto(Selection(sender).Single());
     }
 }

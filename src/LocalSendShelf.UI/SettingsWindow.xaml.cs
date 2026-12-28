@@ -45,6 +45,7 @@ public partial class SettingsWindow : Window
         PopupSwitch.IsChecked = settings.AutoPopupOnArrival;
         FullscreenSwitch.IsChecked = settings.SuppressPopupInFullscreen;
         IncludeNonImageSwitch.IsChecked = settings.IncludeNonImageFiles;
+        GroupLivePhotosSwitch.IsChecked = settings.GroupLivePhotos;
         StartupSwitch.IsChecked = settings.LaunchAtStartup;
         TimeoutSlider.Value = settings.AutoHideSeconds;
 
@@ -95,6 +96,13 @@ public partial class SettingsWindow : Window
         IncludeNonImageSwitch.Content = UiStrings.T(
             "同时接管视频、PDF 等其他文件（支持直拖）",
             "Also show videos, PDFs & other files (drag-ready)");
+        GroupLivePhotosTitle.Text = UiStrings.T(
+            "自动折叠实况照片 (Live Photo)",
+            "Group iPhone Live Photos");
+        GroupLivePhotosDesc.Text = UiStrings.T(
+            "同名前缀的 .HEIC 与短 .MOV 合并为一张 LIVE 卡片",
+            "Merge paired .HEIC and short .MOV files into one LIVE card");
+        AutomationProperties.SetName(GroupLivePhotosSwitch, GroupLivePhotosTitle.Text);
         TimeoutLabel.Text = UiStrings.T("鼠标离开后自动收起", "Auto-hide after pointer leaves");
         AutomationProperties.SetName(TimeoutSlider, UiStrings.T("自动收起秒数", "Auto-hide delay in seconds"));
         UpdateTimeoutValueLabel();
@@ -338,6 +346,7 @@ public partial class SettingsWindow : Window
             AutoPopupOnArrival = PopupSwitch.IsChecked == true,
             SuppressPopupInFullscreen = FullscreenSwitch.IsChecked == true,
             IncludeNonImageFiles = IncludeNonImageSwitch.IsChecked == true,
+            GroupLivePhotos = GroupLivePhotosSwitch.IsChecked == true,
             AutoHideSeconds = (int)TimeoutSlider.Value,
             LaunchAtStartup = StartupSwitch.IsChecked == true,
             UiLanguage = UiStrings.NormalizeLanguageSetting(selectedLanguage),

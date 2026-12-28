@@ -116,6 +116,14 @@
                             <Border Style="{StaticResource RowDivider}"/>
                             <CheckBox x:Name="IncludeNonImageSwitch" Style="{StaticResource Switch}"/>
                             <Border Style="{StaticResource RowDivider}"/>
+                            <CheckBox x:Name="GroupLivePhotosSwitch" Style="{StaticResource Switch}">
+                                <StackPanel Margin="0,2,0,2">
+                                    <TextBlock x:Name="GroupLivePhotosTitle" Foreground="{DynamicResource Ink}" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="GroupLivePhotosDesc" Foreground="{DynamicResource Muted}" FontSize="11"
+                                               TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </CheckBox>
+                            <Border Style="{StaticResource RowDivider}"/>
                             <DockPanel Margin="0,8,0,2">
                                 <TextBlock x:Name="TimeoutLabel" VerticalAlignment="Center" Foreground="{DynamicResource Ink}"/>
                                 <TextBlock x:Name="TimeoutValueLabel" DockPanel.Dock="Right" Width="52" TextAlignment="Right"

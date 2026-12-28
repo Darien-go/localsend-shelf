@@ -6,6 +6,7 @@ using System.IO;
 using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using LocalSendShelf.Core.Constants;
 using LocalSendShelf.Core.Localization;
 using LocalSendShelf.Core.Models;
 
@@ -26,11 +27,17 @@ internal sealed record PersistedShelfEntry(
     bool IsPinned,
     bool DismissedFromShelf = false,
     long FileLastWriteUtcTicks = 0,
-    string? FileIdentityKey = null)
+    string? FileIdentityKey = null,
+    string? LivePhotoVideoPath = null,
+    long LivePhotoVideoSizeBytes = 0,
+    long LivePhotoVideoLastWriteUtcTicks = 0,
+    string? LivePhotoVideoIdentityKey = null)
 {
     public static PersistedShelfEntry FromItem(ShelfItem item, bool dismissed) =>
         new(item.OriginalPath, item.FileSizeBytes, item.ArrivedAt, item.IsPinned,
-            dismissed, item.FileLastWriteUtcTicks, item.FileIdentityKey);
+            dismissed, item.FileLastWriteUtcTicks, item.FileIdentityKey,
+            item.LivePhotoVideoPath, item.LivePhotoVideoSizeBytes,
+            item.LivePhotoVideoLastWriteUtcTicks, item.LivePhotoVideoIdentityKey);
 
     public ShelfItem ToItem(string batchId) => new()
     {
@@ -43,7 +50,11 @@ internal sealed record PersistedShelfEntry(
         FileSizeBytes = FileSizeBytes,
         IsPinned = IsPinned,
         FileLastWriteUtcTicks = FileLastWriteUtcTicks,
-        FileIdentityKey = FileIdentityKey
+        FileIdentityKey = FileIdentityKey,
+        LivePhotoVideoPath = LivePhotoVideoPath,
+        LivePhotoVideoSizeBytes = LivePhotoVideoSizeBytes,
+        LivePhotoVideoLastWriteUtcTicks = LivePhotoVideoLastWriteUtcTicks,
+        LivePhotoVideoIdentityKey = LivePhotoVideoIdentityKey
     };
 }
 
@@ -54,23 +65,34 @@ internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPrope
 {
     public string Id { get; } = Guid.NewGuid().ToString("N");
     private readonly DateTimeOffset _started = started;
+    private IReadOnlyList<PhotoViewModel>? _visiblePhotos;
+
     public DateTimeOffset LastArrival { get; set; } = started;
     public List<PhotoViewModel> Photos { get; } = [];
+    public IReadOnlyList<PhotoViewModel> VisiblePhotos => _visiblePhotos ?? Photos;
+
+    public void ApplyFilter(ShelfFileCategory filter)
+    {
+        _visiblePhotos = filter == ShelfFileCategory.All
+            ? null
+            : Photos.Where(p => p.Item.Category == filter).ToList();
+    }
 
     public string Caption
     {
         get
         {
-            bool allImages = Photos.Count > 0 && Photos.All(p => p.Item.IsImage);
+            var visible = VisiblePhotos;
+            bool allImages = visible.Count > 0 && visible.All(p => p.Item.IsImage);
             string time = _started.LocalDateTime.ToString("HH:mm");
             return allImages
-                ? UiStrings.T($"{time} · {Photos.Count} 张", $"{time} · {Photos.Count} {(Photos.Count == 1 ? "photo" : "photos")}")
-                : UiStrings.T($"{time} · {Photos.Count} 项", $"{time} · {Photos.Count} {(Photos.Count == 1 ? "item" : "items")}");
+                ? UiStrings.T($"{time} · {visible.Count} 张", $"{time} · {visible.Count} {(visible.Count == 1 ? "photo" : "photos")}")
+                : UiStrings.T($"{time} · {visible.Count} 项", $"{time} · {visible.Count} {(visible.Count == 1 ? "item" : "items")}");
         }
     }
 
-    public bool CanDragAll => Photos.Count >= 2;
-    public string DragLabel => UiStrings.T($"拖出本轮全部 ({Photos.Count})", $"Drag all ({Photos.Count})");
+    public bool CanDragAll => VisiblePhotos.Count >= 2;
+    public string DragLabel => UiStrings.T($"拖出本轮全部 ({VisiblePhotos.Count})", $"Drag all ({VisiblePhotos.Count})");
     public string DragAllTooltip => UiStrings.T("按住拖动即可一次性拖出本轮全部文件", "Hold and drag to drop all items in this batch");
     public string RemoveLabel => UiStrings.T("移出", "Remove");
     public string RemoveTooltip => UiStrings.T("仅从面板移出本轮，保留电脑原文件", "Remove batch from shelf (keep files)");
@@ -83,22 +105,7 @@ internal sealed class ShelfBatchViewModel(DateTimeOffset started) : INotifyPrope
 
 internal sealed class PhotoViewModel : INotifyPropertyChanged
 {
-    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"
-    };
-
-    private static readonly HashSet<string> DocumentExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-        ".txt", ".md", ".rtf", ".csv", ".pages", ".numbers", ".key", ".odt", ".ods", ".odp"
-    };
-
-    private static readonly HashSet<string> ArchiveExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz"
-    };
-
+    private static readonly Brush LiveTagBrush = FreezeBrush("#FF5EEAD4");
     private static readonly Brush NeutralTagBrush = FreezeBrush("#FFE5E7EB");
     private static readonly Brush VideoTagBrush = FreezeBrush("#FFA78BFA");
     private static readonly Brush PdfTagBrush = FreezeBrush("#FFF87171");
@@ -123,6 +130,7 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
 
     public bool IsNonImage => !Item.IsImage;
     public bool IsVideo => IsVideoExtension(Item.Extension);
+    public bool CanOpenPreview => AppConstants.IsSafeToOpenWithDefaultApp(Item.OriginalPath);
 
     public bool ShowFullBleedPreview => Preview != null
         && (PreviewKind == CardPreviewKind.Photo || PreviewKind == CardPreviewKind.Thumbnail);
@@ -132,11 +140,33 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
     public bool ShowVideoPlayOverlay => PreviewKind == CardPreviewKind.Thumbnail && Preview != null && IsVideo;
     public bool ShowPlaceholder => Item.IsImage && Item.Status != ShelfItemStatus.Ready;
 
-    // Only show top-left format badge for HEIC photos or full-bleed non-image thumbnails (prevents duplicate PDF badges).
-    public bool ShowTopLeftFormatTag => Item.IsHeic || PreviewKind == CardPreviewKind.Thumbnail;
-    public string TopLeftTagText => Item.IsHeic ? "HEIC" : ExtensionBadge;
-    public Brush TopLeftTagForeground => ResolveFormatTagBrush(Item.IsHeic, Item.Extension);
+    // Show top-left format badge for Live Photos, HEIC photos, or full-bleed non-image thumbnails.
+    public bool ShowTopLeftFormatTag => Item.IsLivePhoto || Item.IsHeic || PreviewKind == CardPreviewKind.Thumbnail;
+    public string TopLeftTagText => Item.IsLivePhoto ? "LIVE" : Item.IsHeic ? "HEIC" : ExtensionBadge;
+    public Brush TopLeftTagForeground => Item.IsLivePhoto
+        ? LiveTagBrush
+        : ResolveFormatTagBrush(Item.IsHeic, Item.Extension);
     public Brush ExtensionBadgeForeground => ResolveFormatTagBrush(isHeic: false, Item.Extension);
+
+    public string? MediaBadgeText
+    {
+        get
+        {
+            if (IsVideo && Item.MediaDuration is { } duration && duration > TimeSpan.Zero)
+            {
+                return duration >= TimeSpan.FromHours(1)
+                    ? $"{(int)duration.TotalHours}:{duration.Minutes:D2}:{duration.Seconds:D2}"
+                    : $"{duration.Minutes}:{duration.Seconds:D2}";
+            }
+
+            if (AppConstants.IsPdfExtension(Item.Extension) && Item.DocumentPageCount is int pages && pages >= 1)
+                return UiStrings.T($"{pages} 页", $"{pages}p");
+
+            return null;
+        }
+    }
+
+    public bool ShowMediaBadge => !string.IsNullOrEmpty(MediaBadgeText) && !JustCopied;
 
     public string ExtensionBadge
     {
@@ -162,9 +192,15 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
     public string CopyActionTooltip => Item.IsImage
         ? UiStrings.T("复制图片（也可直接单击卡片复制）", "Copy image (or click card)")
         : UiStrings.T("复制文件（也可直接单击卡片复制）", "Copy file (or click card)");
+    public string PreviewTooltip => UiStrings.T("用默认应用打开预览", "Open with default app");
+    public string PlayVideoTooltip => UiStrings.T("用默认播放器播放", "Play with default player");
     public string MenuCopyHeader => Item.IsImage
         ? UiStrings.T("复制图片（直接 Ctrl+V 粘贴）", "Copy image (Ctrl+V)")
         : UiStrings.T("复制文件（直接 Ctrl+V 粘贴）", "Copy file (Ctrl+V)");
+    public string MenuOpenPreviewHeader => UiStrings.T("用默认应用打开", "Open with default app");
+    public string MenuCopyLiveVideoHeader => UiStrings.T("复制实况视频 (.MOV)", "Copy Live Video (.MOV)");
+    public string MenuPlayLiveVideoHeader => UiStrings.T("播放实况视频", "Play Live Video");
+    public string MenuSplitLivePhotoHeader => UiStrings.T("展开为独立卡片", "Split Live Photo");
     public string MenuPinHeader => UiStrings.T("钉住 / 取消钉住", "Pin / Unpin");
     public string MenuRevealHeader => UiStrings.T("在文件夹中定位", "Show in Explorer");
     public string MenuRemoveHeader => UiStrings.T("仅从面板移出（保留原文件）", "Remove from shelf (keep file)");
@@ -176,16 +212,16 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
 
     internal static bool IsVideoExtension(string? extension) =>
-        !string.IsNullOrWhiteSpace(extension) && VideoExtensions.Contains(extension);
+        AppConstants.IsVideoExtension(extension);
 
     internal static string ResolveFormatTagHex(bool isHeic, string? extension)
     {
         if (isHeic) return "#E5E7EB";
         if (string.IsNullOrWhiteSpace(extension)) return "#9CA3AF";
-        if (VideoExtensions.Contains(extension)) return "#A78BFA";
-        if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase)) return "#F87171";
-        if (DocumentExtensions.Contains(extension)) return "#60A5FA";
-        if (ArchiveExtensions.Contains(extension)) return "#FBBF24";
+        if (AppConstants.IsVideoExtension(extension)) return "#A78BFA";
+        if (AppConstants.IsPdfExtension(extension)) return "#F87171";
+        if (AppConstants.IsDocumentExtension(extension)) return "#60A5FA";
+        if (AppConstants.IsArchiveExtension(extension)) return "#FBBF24";
         return "#9CA3AF";
     }
 
@@ -193,10 +229,10 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
     {
         if (isHeic) return NeutralTagBrush;
         if (string.IsNullOrWhiteSpace(extension)) return OtherTagBrush;
-        if (VideoExtensions.Contains(extension)) return VideoTagBrush;
-        if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase)) return PdfTagBrush;
-        if (DocumentExtensions.Contains(extension)) return DocumentTagBrush;
-        if (ArchiveExtensions.Contains(extension)) return ArchiveTagBrush;
+        if (AppConstants.IsVideoExtension(extension)) return VideoTagBrush;
+        if (AppConstants.IsPdfExtension(extension)) return PdfTagBrush;
+        if (AppConstants.IsDocumentExtension(extension)) return DocumentTagBrush;
+        if (AppConstants.IsArchiveExtension(extension)) return ArchiveTagBrush;
         return OtherTagBrush;
     }
 
@@ -233,6 +269,46 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new(nameof(Item)));
     }
 
+    public void ApplyMediaMetadata(FileMediaMetadata? metadata)
+    {
+        Item = Item with
+        {
+            MediaDuration = metadata?.Duration,
+            DocumentPageCount = metadata?.PageCount
+        };
+        PropertyChanged?.Invoke(this, new(nameof(Item)));
+        PropertyChanged?.Invoke(this, new(nameof(MediaBadgeText)));
+        PropertyChanged?.Invoke(this, new(nameof(ShowMediaBadge)));
+    }
+
+    public void AttachLivePhotoVideo(
+        string videoPath,
+        long sizeBytes,
+        long lastWriteUtcTicks,
+        string? identityKey)
+    {
+        Item = Item with
+        {
+            LivePhotoVideoPath = videoPath,
+            LivePhotoVideoSizeBytes = sizeBytes,
+            LivePhotoVideoLastWriteUtcTicks = lastWriteUtcTicks,
+            LivePhotoVideoIdentityKey = identityKey
+        };
+        PropertyChanged?.Invoke(this, new(null));
+    }
+
+    public void DetachLivePhotoVideo()
+    {
+        Item = Item with
+        {
+            LivePhotoVideoPath = null,
+            LivePhotoVideoSizeBytes = 0,
+            LivePhotoVideoLastWriteUtcTicks = 0,
+            LivePhotoVideoIdentityKey = null
+        };
+        PropertyChanged?.Invoke(this, new(null));
+    }
+
     public int BeginCopiedFeedback()
     {
         int version = ++_copiedVersion;
@@ -240,6 +316,7 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
         {
             JustCopied = true;
             PropertyChanged?.Invoke(this, new(nameof(JustCopied)));
+            PropertyChanged?.Invoke(this, new(nameof(ShowMediaBadge)));
         }
         return version;
     }
@@ -250,6 +327,7 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
             return;
         JustCopied = false;
         PropertyChanged?.Invoke(this, new(nameof(JustCopied)));
+        PropertyChanged?.Invoke(this, new(nameof(ShowMediaBadge)));
     }
 
     public void SetJustCopied(bool copied)
@@ -258,6 +336,7 @@ internal sealed class PhotoViewModel : INotifyPropertyChanged
         if (JustCopied == copied) return;
         JustCopied = copied;
         PropertyChanged?.Invoke(this, new(nameof(JustCopied)));
+        PropertyChanged?.Invoke(this, new(nameof(ShowMediaBadge)));
     }
 
     public void SetPreview(ThumbnailResult? result, BitmapImage? preview)
@@ -329,72 +408,276 @@ internal sealed class ShelfSession
 {
     private readonly Dictionary<string, PhotoViewModel> _tracked = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ShelfBatchViewModel> _batches = [];
+    private readonly HashSet<string> _splitLivePhotoStems = new(StringComparer.OrdinalIgnoreCase);
+
     public ObservableCollection<object> Rows { get; } = [];
+    public ShelfFileCategory ActiveFilter { get; private set; } = ShelfFileCategory.All;
     public int Count => _tracked.Count;
+    public int TotalCount => _tracked.Count;
+    public int ImageCount { get; private set; }
+    public int VideoCount { get; private set; }
+    public int DocumentCount { get; private set; }
+    public int OtherCount { get; private set; }
+
+    public bool HasMultipleCategories
+    {
+        get
+        {
+            int distinct = (ImageCount > 0 ? 1 : 0)
+                         + (VideoCount > 0 ? 1 : 0)
+                         + (DocumentCount > 0 ? 1 : 0)
+                         + (OtherCount > 0 ? 1 : 0);
+            return distinct >= 2 || ActiveFilter != ShelfFileCategory.All;
+        }
+    }
+
     public IEnumerable<PhotoViewModel> Tracked => _tracked.Values;
     public bool Contains(PhotoViewModel photo) =>
         _tracked.GetValueOrDefault(photo.Item.OriginalPath) == photo;
 
-    public List<PhotoViewModel> Add(IEnumerable<PersistedShelfEntry> files, int windowSeconds)
+    public void SetFilter(ShelfFileCategory category)
+    {
+        if (ActiveFilter == category) return;
+        ActiveFilter = category;
+        Rebuild();
+    }
+
+    internal static string GetLivePhotoStemKey(string filePath)
+    {
+        string dir = Path.GetDirectoryName(filePath) ?? string.Empty;
+        if (!string.IsNullOrEmpty(dir))
+        {
+            try { dir = Path.GetFullPath(dir); }
+            catch { }
+            dir = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        string stem = Path.GetFileNameWithoutExtension(filePath) ?? string.Empty;
+        return $"{dir}|{stem}";
+    }
+
+    public List<PhotoViewModel> Add(
+        IEnumerable<PersistedShelfEntry> files,
+        int windowSeconds,
+        bool groupLivePhotos = true) =>
+        Add(files, windowSeconds, groupLivePhotos, out _);
+
+    public List<PhotoViewModel> Add(
+        IEnumerable<PersistedShelfEntry> files,
+        int windowSeconds,
+        bool groupLivePhotos,
+        out bool sessionMutated)
     {
         var added = new List<PhotoViewModel>();
-        var changed = new HashSet<ShelfBatchViewModel>();
-        foreach (var file in files.OrderBy(f => f.ArrivedAt))
+        sessionMutated = false;
+
+        foreach (var rawFile in files.OrderBy(f => f.ArrivedAt))
         {
+            var file = rawFile;
+            string ext = Path.GetExtension(file.OriginalPath);
+
+            // If this .MOV is already attached to an existing Live Photo card, update companion metadata in-place.
+            if (groupLivePhotos && AppConstants.IsLivePhotoCompanionExtension(ext))
+            {
+                var existingOwner = _tracked.Values.FirstOrDefault(p =>
+                    p.Item.IsLivePhoto &&
+                    string.Equals(p.Item.LivePhotoVideoPath, file.OriginalPath, StringComparison.OrdinalIgnoreCase));
+                if (existingOwner != null)
+                {
+                    if (file.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes)
+                    {
+                        existingOwner.AttachLivePhotoVideo(
+                            file.OriginalPath,
+                            file.FileSizeBytes,
+                            file.FileLastWriteUtcTicks,
+                            file.FileIdentityKey);
+                        sessionMutated = true;
+                    }
+                    continue;
+                }
+
+                // Pair incoming short .MOV with an already-tracked still photo.
+                if (file.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes)
+                {
+                    string stemKey = GetLivePhotoStemKey(file.OriginalPath);
+                    if (!_splitLivePhotoStems.Contains(stemKey))
+                    {
+                        var stillMatch = _tracked.Values.FirstOrDefault(p =>
+                            !p.Item.IsLivePhoto &&
+                            AppConstants.IsLivePhotoStillExtension(p.Item.Extension) &&
+                            string.Equals(GetLivePhotoStemKey(p.Item.OriginalPath), stemKey, StringComparison.OrdinalIgnoreCase) &&
+                            Math.Abs((p.Item.ArrivedAt - file.ArrivedAt).TotalSeconds) <= AppConstants.LivePhotoPairingWindowSeconds);
+
+                        if (stillMatch != null)
+                        {
+                            if (_tracked.TryGetValue(file.OriginalPath, out var staleMov))
+                                RemoveInternal(staleMov);
+
+                            stillMatch.AttachLivePhotoVideo(
+                                file.OriginalPath,
+                                file.FileSizeBytes,
+                                file.FileLastWriteUtcTicks,
+                                file.FileIdentityKey);
+                            sessionMutated = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Pair incoming still photo with an already-tracked short .MOV card.
+            if (groupLivePhotos &&
+                AppConstants.IsLivePhotoStillExtension(ext) &&
+                string.IsNullOrWhiteSpace(file.LivePhotoVideoPath))
+            {
+                string stemKey = GetLivePhotoStemKey(file.OriginalPath);
+                if (!_splitLivePhotoStems.Contains(stemKey))
+                {
+                    var movMatch = _tracked.Values.FirstOrDefault(p =>
+                        AppConstants.IsLivePhotoCompanionExtension(p.Item.Extension) &&
+                        p.Item.FileSizeBytes <= AppConstants.MaxLivePhotoCompanionSizeBytes &&
+                        string.Equals(GetLivePhotoStemKey(p.Item.OriginalPath), stemKey, StringComparison.OrdinalIgnoreCase) &&
+                        Math.Abs((file.ArrivedAt - p.Item.ArrivedAt).TotalSeconds) <= AppConstants.LivePhotoPairingWindowSeconds);
+
+                    if (movMatch != null)
+                    {
+                        file = file with
+                        {
+                            IsPinned = file.IsPinned || movMatch.Item.IsPinned,
+                            LivePhotoVideoPath = movMatch.Item.OriginalPath,
+                            LivePhotoVideoSizeBytes = movMatch.Item.FileSizeBytes,
+                            LivePhotoVideoLastWriteUtcTicks = movMatch.Item.FileLastWriteUtcTicks,
+                            LivePhotoVideoIdentityKey = movMatch.Item.FileIdentityKey
+                        };
+                        RemoveInternal(movMatch);
+                        sessionMutated = true;
+                    }
+                }
+            }
+
             bool pinned = false;
             if (_tracked.TryGetValue(file.OriginalPath, out var previous))
             {
                 if (previous.Item.ArrivedAt >= file.ArrivedAt)
                 {
-                    if (file.IsPinned && !previous.Item.IsPinned) previous.TogglePin();
+                    if (file.IsPinned && !previous.Item.IsPinned)
+                    {
+                        previous.TogglePin();
+                        sessionMutated = true;
+                    }
                     continue;
                 }
                 pinned = previous.Item.IsPinned;
-                Remove([previous]);
+                if (previous.Item.IsLivePhoto &&
+                    string.IsNullOrWhiteSpace(file.LivePhotoVideoPath) &&
+                    groupLivePhotos &&
+                    !_splitLivePhotoStems.Contains(GetLivePhotoStemKey(file.OriginalPath)))
+                {
+                    file = file with
+                    {
+                        LivePhotoVideoPath = previous.Item.LivePhotoVideoPath,
+                        LivePhotoVideoSizeBytes = previous.Item.LivePhotoVideoSizeBytes,
+                        LivePhotoVideoLastWriteUtcTicks = previous.Item.LivePhotoVideoLastWriteUtcTicks,
+                        LivePhotoVideoIdentityKey = previous.Item.LivePhotoVideoIdentityKey
+                    };
+                }
+                RemoveInternal(previous);
             }
+
             var batch = _batches.FirstOrDefault();
             if (batch == null || Math.Abs((file.ArrivedAt - batch.LastArrival).TotalSeconds) > windowSeconds)
             {
                 batch = new(file.ArrivedAt);
                 _batches.Insert(0, batch);
-                Rows.Insert(0, batch);
             }
             if (file.ArrivedAt > batch.LastArrival) batch.LastArrival = file.ArrivedAt;
+
             var photo = new PhotoViewModel(batch, file);
             if (pinned && !photo.Item.IsPinned) photo.TogglePin();
             batch.Photos.Add(photo);
             _tracked.Add(file.OriginalPath, photo);
             added.Add(photo);
-            changed.Add(batch);
+            sessionMutated = true;
         }
-        foreach (var batch in changed)
-            if (batch.Photos.Count != 0) UpdateRows(batch);
+
+        if (sessionMutated)
+            Rebuild();
+
         return added.Where(Contains).ToList();
+    }
+
+    public PhotoViewModel? SplitLivePhoto(PhotoViewModel photo)
+    {
+        if (!Contains(photo) || !photo.Item.IsLivePhoto || string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath))
+            return null;
+
+        string videoPath = photo.Item.LivePhotoVideoPath;
+        long videoSize = photo.Item.LivePhotoVideoSizeBytes;
+        long videoTicks = photo.Item.LivePhotoVideoLastWriteUtcTicks;
+        string? videoIdentity = photo.Item.LivePhotoVideoIdentityKey;
+
+        if (videoSize <= 0 && File.Exists(videoPath))
+        {
+            try { videoSize = new FileInfo(videoPath).Length; }
+            catch { }
+        }
+
+        _splitLivePhotoStems.Add(GetLivePhotoStemKey(photo.Item.OriginalPath));
+        photo.DetachLivePhotoVideo();
+
+        if (_tracked.ContainsKey(videoPath))
+        {
+            Rebuild();
+            return null;
+        }
+
+        var movEntry = new PersistedShelfEntry(
+            videoPath,
+            videoSize,
+            photo.Item.ArrivedAt,
+            photo.Item.IsPinned,
+            DismissedFromShelf: false,
+            FileLastWriteUtcTicks: videoTicks,
+            FileIdentityKey: videoIdentity);
+
+        var movCard = new PhotoViewModel(photo.Batch, movEntry);
+        int index = photo.Batch.Photos.IndexOf(photo);
+        photo.Batch.Photos.Insert(index >= 0 ? index + 1 : photo.Batch.Photos.Count, movCard);
+        _tracked.Add(videoPath, movCard);
+
+        Rebuild();
+        return movCard;
     }
 
     public void Remove(IEnumerable<PhotoViewModel> photos)
     {
-        foreach (var group in photos.Where(Contains).GroupBy(p => p.Batch))
+        bool removedAny = false;
+        foreach (var photo in photos.Where(Contains).ToArray())
         {
-            var batch = group.Key;
-            foreach (var photo in group)
-            {
-                _tracked.Remove(photo.Item.OriginalPath);
-                batch.Photos.Remove(photo);
-            }
-            UpdateRows(batch);
-            if (batch.Photos.Count == 0)
-            {
-                _batches.Remove(batch);
-                Rows.Remove(batch);
-            }
+            RemoveInternal(photo);
+            removedAny = true;
         }
+        if (removedAny)
+            Rebuild();
+    }
+
+    private void RemoveInternal(PhotoViewModel photo)
+    {
+        _tracked.Remove(photo.Item.OriginalPath);
+        photo.Batch.Photos.Remove(photo);
+        if (photo.Batch.Photos.Count == 0)
+            _batches.Remove(photo.Batch);
     }
 
     public void Clear()
     {
         _tracked.Clear();
         _batches.Clear();
+        _splitLivePhotoStems.Clear();
+        ActiveFilter = ShelfFileCategory.All;
+        ImageCount = 0;
+        VideoCount = 0;
+        DocumentCount = 0;
+        OtherCount = 0;
         Rows.Clear();
     }
 
@@ -415,9 +698,14 @@ internal sealed class ShelfSession
 
         if (hiddenRecycleItems != null)
         {
+            var liveCompanionPaths = _tracked.Values
+                .Where(p => p.Item.IsLivePhoto && !string.IsNullOrWhiteSpace(p.Item.LivePhotoVideoPath))
+                .Select(p => p.Item.LivePhotoVideoPath!)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
             foreach (var item in hiddenRecycleItems)
             {
-                if (!_tracked.ContainsKey(item.OriginalPath))
+                if (!_tracked.ContainsKey(item.OriginalPath) && !liveCompanionPaths.Contains(item.OriginalPath))
                 {
                     list.Add(PersistedShelfEntry.FromItem(item, dismissed: true));
                 }
@@ -519,21 +807,66 @@ internal sealed class ShelfSession
         }
     }
 
-    private void UpdateRows(ShelfBatchViewModel batch)
+    private int GetCategoryCount(ShelfFileCategory category) => category switch
     {
-        int index = Rows.IndexOf(batch) + 1;
-        for (int i = 0; i < batch.Photos.Count; i += 2, index++)
+        ShelfFileCategory.Image => ImageCount,
+        ShelfFileCategory.Video => VideoCount,
+        ShelfFileCategory.Document => DocumentCount,
+        ShelfFileCategory.Other => OtherCount,
+        _ => TotalCount
+    };
+
+    private void Rebuild()
+    {
+        int images = 0, videos = 0, documents = 0, others = 0;
+        foreach (var photo in _tracked.Values)
         {
-            var row = new PhotoRow(
-                batch.Photos[i],
-                batch.Photos.ElementAtOrDefault(i + 1));
-            if (index < Rows.Count && Rows[index] is PhotoRow old)
+            switch (photo.Item.Category)
             {
-                if (old != row) Rows[index] = row;
+                case ShelfFileCategory.Image: images++; break;
+                case ShelfFileCategory.Video: videos++; break;
+                case ShelfFileCategory.Document: documents++; break;
+                default: others++; break;
             }
-            else Rows.Insert(index, row);
         }
-        while (index < Rows.Count && Rows[index] is PhotoRow) Rows.RemoveAt(index);
-        batch.Refresh();
+        ImageCount = images;
+        VideoCount = videos;
+        DocumentCount = documents;
+        OtherCount = others;
+
+        if (ActiveFilter != ShelfFileCategory.All && GetCategoryCount(ActiveFilter) == 0)
+            ActiveFilter = ShelfFileCategory.All;
+
+        var desired = new List<object>();
+        foreach (var batch in _batches)
+        {
+            batch.ApplyFilter(ActiveFilter);
+            var visible = batch.VisiblePhotos;
+            if (visible.Count == 0)
+            {
+                batch.Refresh();
+                continue;
+            }
+
+            desired.Add(batch);
+            for (int i = 0; i < visible.Count; i += 2)
+            {
+                desired.Add(new PhotoRow(
+                    visible[i],
+                    i + 1 < visible.Count ? visible[i + 1] : null));
+            }
+            batch.Refresh();
+        }
+
+        int min = Math.Min(Rows.Count, desired.Count);
+        for (int i = 0; i < min; i++)
+        {
+            if (!Equals(Rows[i], desired[i]))
+                Rows[i] = desired[i];
+        }
+        while (Rows.Count > desired.Count)
+            Rows.RemoveAt(Rows.Count - 1);
+        for (int i = min; i < desired.Count; i++)
+            Rows.Add(desired[i]);
     }
 }
