@@ -69,14 +69,32 @@ public static class AppConstants
         ".xz"
     };
 
+    public static readonly IReadOnlySet<string> SafeOpenExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        // Static images
+        ".heic", ".heif", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif",
+        // Videos
+        ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v",
+        // Audio
+        ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".wma",
+        // Macro-free documents & plain text
+        ".pdf", ".txt", ".md", ".rtf", ".csv",
+        ".docx", ".xlsx", ".pptx",
+        ".odt", ".ods", ".odp", ".epub",
+        ".pages", ".numbers", ".key"
+    };
+
     public static readonly IReadOnlySet<string> BlockedOpenExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         ".exe", ".com", ".bat", ".cmd", ".ps1", ".psm1", ".psd1",
-        ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
-        ".msc", ".msi", ".msp", ".msu", ".scr", ".pif", ".cpl",
-        ".reg", ".hta", ".jar", ".lnk", ".url", ".inf",
+        ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".sct", ".wsc", ".ws",
+        ".msc", ".msi", ".msp", ".msu", ".msix", ".msixbundle", ".appx", ".appxbundle",
+        ".scr", ".pif", ".cpl", ".reg", ".hta", ".jar", ".jnlp", ".lnk", ".url", ".inf",
         ".dll", ".sys", ".ocx", ".application", ".appref-ms", ".gadget", ".scf",
-        ".sh", ".py", ".rb", ".pl", ".chm", ".iso", ".img", ".vhd", ".vhdx"
+        ".sh", ".py", ".pyw", ".rb", ".pl", ".chm", ".iso", ".img", ".vhd", ".vhdx",
+        ".rdp", ".diagcab", ".search-ms", ".searchConnector-ms", ".library-ms", ".settingcontent-ms",
+        ".doc", ".xls", ".ppt", ".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm", ".xlam", ".ppam", ".iqy", ".slk",
+        ".html", ".htm", ".mht", ".mhtml", ".svg"
     };
 
     public const long MaxLivePhotoCompanionSizeBytes = 30L * 1024 * 1024;
@@ -183,11 +201,24 @@ public static class AppConstants
         if (string.IsNullOrWhiteSpace(filePath))
             return false;
 
-        string? ext = Path.GetExtension(filePath);
-        if (string.IsNullOrWhiteSpace(ext))
+        // Reject leading/trailing whitespace or trailing dots (Windows shell normalization bypass like "evil.exe. ")
+        if (char.IsWhiteSpace(filePath[0]) || char.IsWhiteSpace(filePath[^1]) || filePath[^1] == '.')
             return false;
 
-        return !BlockedOpenExtensions.Contains(ext.Trim());
+        // Reject UNC / network / device paths (\\server\share, //server/share, \\?\...)
+        if (filePath.StartsWith(@"\\", StringComparison.Ordinal) ||
+            filePath.StartsWith("//", StringComparison.Ordinal))
+            return false;
+
+        // Reject NTFS Alternate Data Streams (any colon outside the drive-letter index 1)
+        if (filePath[0] == ':' || (filePath.Length > 2 && filePath.IndexOf(':', 2) >= 0))
+            return false;
+
+        string? ext = Path.GetExtension(filePath);
+        if (string.IsNullOrWhiteSpace(ext) || ext.Length <= 1)
+            return false;
+
+        return SafeOpenExtensions.Contains(ext) && !BlockedOpenExtensions.Contains(ext);
     }
 
     public static bool IsLivePhotoStillExtension(string? extension)

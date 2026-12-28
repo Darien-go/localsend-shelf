@@ -98,16 +98,31 @@ public sealed class CoreContractTests
     [InlineData(@"C:\Receive\report.pdf", true)]
     [InlineData(@"C:\Receive\photo.heic", true)]
     [InlineData(@"C:\Receive\notes.docx", true)]
+    [InlineData(@"C:\Receive\voice.m4a", true)]
     [InlineData(@"C:\Receive\setup.exe", false)]
     [InlineData(@"C:\Receive\run.bat", false)]
     [InlineData(@"C:\Receive\script.ps1", false)]
     [InlineData(@"C:\Receive\payload.vbs", false)]
     [InlineData(@"C:\Receive\shortcut.lnk", false)]
     [InlineData(@"C:\Receive\installer.msi", false)]
+    [InlineData(@"C:\Receive\package.msix", false)]
+    [InlineData(@"C:\Receive\macro.docm", false)]
+    [InlineData(@"C:\Receive\macro.xlsm", false)]
+    [InlineData(@"C:\Receive\legacy.doc", false)]
+    [InlineData(@"C:\Receive\silent.pyw", false)]
+    [InlineData(@"C:\Receive\remote.rdp", false)]
+    [InlineData(@"C:\Receive\scriptlet.sct", false)]
+    [InlineData(@"C:\Receive\page.html", false)]
+    [InlineData(@"C:\Receive\vector.svg", false)]
     [InlineData(@"C:\Receive\disk.iso", false)]
+    [InlineData(@"C:\Receive\archive.zip", false)]
+    [InlineData(@"C:\Receive\evil.exe. ", false)]
+    [InlineData(@"C:\Receive\evil.exe.", false)]
+    [InlineData(@"C:\Receive\evil.exe:safe.pdf", false)]
+    [InlineData(@"\\fileserver\share\clip.mp4", false)]
     [InlineData(@"C:\Receive\noextension", false)]
     [InlineData("", false)]
-    public void IsSafeToOpenWithDefaultApp_BlocksExecutablesAndScripts(string path, bool expected)
+    public void IsSafeToOpenWithDefaultApp_EnforcesStrictLocalAllowlist(string path, bool expected)
     {
         Assert.Equal(expected, AppConstants.IsSafeToOpenWithDefaultApp(path));
     }
