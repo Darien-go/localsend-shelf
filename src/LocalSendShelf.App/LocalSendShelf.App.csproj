@@ -10,7 +10,7 @@
     <RootNamespace>LocalSendShelfHost</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\LocalSendShelf.ico</ApplicationIcon>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>LocalSend Shelf</Product>
   </PropertyGroup>
   <ItemGroup>

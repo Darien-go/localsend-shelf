@@ -89,7 +89,7 @@ public partial class App : Application
                 trayService.ShowSubtleBalloonIfNeeded(
                     UiStrings.T("LocalSend Shelf 已启动", "LocalSend Shelf is running"),
                     UiStrings.T(
-                        "已常驻右下角托盘；用手机 LocalSend 传图或单击托盘图标即可打开面板。",
+                        "已常驻右下角托盘；用手机 LocalSend 传图/文件或单击托盘图标即可打开面板。",
                         "Quietly docked in your system tray. Send files from LocalSend or click the tray icon anytime."));
                 _coordinator.ShowShelfNoActivate();
             }
