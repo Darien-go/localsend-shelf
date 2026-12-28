@@ -206,8 +206,21 @@ public sealed class FileSafetyService : IFileSafetyService
 
         try
         {
+            if (!AppConstants.IsSafeToOpenWithDefaultApp(filePath))
+                return false;
+
             string? fullPath = NormalizePath(filePath);
-            if (fullPath == null || !AppConstants.IsSafeToOpenWithDefaultApp(fullPath))
+            if (fullPath == null ||
+                Path.GetPathRoot(fullPath) is not { Length: 3 } root ||
+                !char.IsLetter(root[0]) ||
+                root[1] != ':' ||
+                root[2] != '\\')
+                return false;
+
+            if (!AppConstants.IsSafeToOpenWithDefaultApp(fullPath))
+                return false;
+
+            if (Path.GetDirectoryName(fullPath) is not { } parentDir || !IsSafeDirectory(parentDir))
                 return false;
 
             if (!IsRegularExistingFile(fullPath))

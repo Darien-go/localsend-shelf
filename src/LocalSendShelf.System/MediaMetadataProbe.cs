@@ -25,6 +25,7 @@ internal static class MediaMetadataProbe
     private const int MaxReasonablePdfPageCount = 1_000_000;
     private const int MaxPdfDictBackwardScan = 4096;
     private const int MaxPdfDictForwardScan = 65536;
+    private const int MaxDictionaryLookupsPerChunk = 256;
 
     private static readonly Guid IidIShellItem2 = new("7e9fb0d3-919f-4307-ab2e-9b1860310c93");
 
@@ -384,26 +385,29 @@ internal static class MediaMetadataProbe
             int maxPagesCount = 0;
             int pageObjectCount = 0;
             byte[] chunkBuffer = new byte[(int)Math.Min(fileLength, PdfChunkBytes)];
+            bool scannedFullFile = fileLength <= PdfHeadWindowBytes + PdfTailWindowBytes;
 
-            if (fileLength <= PdfHeadWindowBytes + PdfTailWindowBytes)
+            if (scannedFullFile)
             {
-                if (!ScanPdfRange(stream, chunkBuffer, 0, fileLength, ref maxPagesCount, ref pageObjectCount, ct))
+                if (!ScanPdfRange(stream, chunkBuffer, 0, fileLength, countPageObjects: true, ref maxPagesCount, ref pageObjectCount, ct))
                     return null;
             }
             else
             {
-                if (!ScanPdfRange(stream, chunkBuffer, 0, PdfHeadWindowBytes, ref maxPagesCount, ref pageObjectCount, ct))
+                if (!ScanPdfRange(stream, chunkBuffer, 0, PdfHeadWindowBytes, countPageObjects: false, ref maxPagesCount, ref pageObjectCount, ct))
                     return null;
 
                 long tailStart = Math.Max(PdfHeadWindowBytes, fileLength - PdfTailWindowBytes);
-                if (!ScanPdfRange(stream, chunkBuffer, tailStart, fileLength, ref maxPagesCount, ref pageObjectCount, ct))
+                if (!ScanPdfRange(stream, chunkBuffer, tailStart, fileLength, countPageObjects: false, ref maxPagesCount, ref pageObjectCount, ct))
                     return null;
             }
 
             if (maxPagesCount > 0)
                 return maxPagesCount;
 
-            int fallbackCount = Math.Max(pageObjectCount, linearizedPageCount);
+            int fallbackCount = scannedFullFile
+                ? Math.Max(pageObjectCount, linearizedPageCount)
+                : linearizedPageCount;
             return fallbackCount > 0 ? fallbackCount : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or RegexMatchTimeoutException)
@@ -418,6 +422,7 @@ internal static class MediaMetadataProbe
         byte[] buffer,
         long rangeStart,
         long rangeEnd,
+        bool countPageObjects,
         ref int maxPagesCount,
         ref int pageObjectCount,
         CancellationToken ct)
@@ -442,7 +447,8 @@ internal static class MediaMetadataProbe
                 : chunkEnd;
 
             string text = Encoding.Latin1.GetString(buffer, 0, bytesRead);
-            ScanPdfChunk(text, chunkStart, countedUpTo, safePageCountEnd, ref maxPagesCount, ref pageObjectCount);
+            if (!ScanPdfChunk(text, chunkStart, countedUpTo, safePageCountEnd, countPageObjects, ref maxPagesCount, ref pageObjectCount, ct))
+                return false;
 
             countedUpTo = safePageCountEnd;
             if (chunkEnd >= rangeEnd)
@@ -457,16 +463,26 @@ internal static class MediaMetadataProbe
         return true;
     }
 
-    private static void ScanPdfChunk(
+    private static bool ScanPdfChunk(
         string text,
         long chunkFileStart,
         long pageCountWindowStart,
         long pageCountWindowEnd,
+        bool countPageObjects,
         ref int maxPagesCount,
-        ref int pageObjectCount)
+        ref int pageObjectCount,
+        CancellationToken ct)
     {
+        int dictionaryLookups = 0;
         foreach (Match match in PagesTypeRegex.Matches(text))
         {
+            if (ct.IsCancellationRequested)
+                return false;
+
+            if (dictionaryLookups >= MaxDictionaryLookupsPerChunk)
+                break;
+
+            dictionaryLookups++;
             if (!TryFindEnclosingDictionary(text, match.Index, match.Index + match.Length, out int contentStart, out int contentEnd))
                 continue;
 
@@ -475,12 +491,20 @@ internal static class MediaMetadataProbe
                 maxPagesCount = count.Value;
         }
 
-        foreach (Match match in PageTypeRegex.Matches(text))
+        if (countPageObjects)
         {
-            long absoluteOffset = chunkFileStart + match.Index;
-            if (absoluteOffset >= pageCountWindowStart && absoluteOffset < pageCountWindowEnd)
-                pageObjectCount++;
+            foreach (Match match in PageTypeRegex.Matches(text))
+            {
+                if (ct.IsCancellationRequested)
+                    return false;
+
+                long absoluteOffset = chunkFileStart + match.Index;
+                if (absoluteOffset >= pageCountWindowStart && absoluteOffset < pageCountWindowEnd)
+                    pageObjectCount++;
+            }
         }
+
+        return !ct.IsCancellationRequested;
     }
 
     private static int TryExtractLinearizedPageCount(string headerText)
