@@ -17,6 +17,15 @@ namespace LocalSendShelf.System;
 
 public sealed class FileSafetyService : IFileSafetyService
 {
+    private readonly Func<ProcessStartInfo, bool> _defaultAppLauncher;
+
+    public FileSafetyService() : this(null) { }
+
+    internal FileSafetyService(Func<ProcessStartInfo, bool>? defaultAppLauncher)
+    {
+        _defaultAppLauncher = defaultAppLauncher ?? DefaultStartProcess;
+    }
+
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string BitBucketVolumeKeyPrefix = @"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\";
     private const uint CoinitApartmentThreaded = 0x2;
@@ -127,6 +136,119 @@ public sealed class FileSafetyService : IFileSafetyService
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         return tcs.Task;
+    }
+
+    public Task<FileMediaMetadata?> TryExtractMediaMetadataAsync(
+        string filePath,
+        CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(filePath))
+            return Task.FromResult<FileMediaMetadata?>(null);
+
+        string? fullPath = NormalizePath(filePath);
+        if (fullPath == null)
+            return Task.FromResult<FileMediaMetadata?>(null);
+
+        string ext = Path.GetExtension(fullPath);
+        bool isVideo = AppConstants.IsVideoExtension(ext);
+        bool isPdf = !isVideo && AppConstants.IsPdfExtension(ext);
+        if (!isVideo && !isPdf)
+            return Task.FromResult<FileMediaMetadata?>(null);
+
+        if (!IsRegularExistingFile(fullPath))
+            return Task.FromResult<FileMediaMetadata?>(null);
+
+        if (isPdf)
+            return Task.Run(() => MediaMetadataProbe.TryProbePdfMetadata(fullPath, ct), CancellationToken.None);
+
+        var tcs = new TaskCompletionSource<FileMediaMetadata?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            int hrCo = CoInitializeEx(0, CoinitApartmentThreaded | CoinitDisableOle1Dde);
+            bool uninitialize = hrCo == 0 || hrCo == SFalse;
+            try
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    tcs.TrySetResult(null);
+                    return;
+                }
+
+                FileMediaMetadata? result = MediaMetadataProbe.TryProbeVideoMetadataOnCurrentSta(fullPath, ct);
+                tcs.TrySetResult(result);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("提取视频元数据失败：{0}", ex.Message);
+                tcs.TrySetResult(null);
+            }
+            finally
+            {
+                if (uninitialize)
+                    CoUninitialize();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "LocalSendShelf MediaMetadata STA"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return tcs.Task;
+    }
+
+    public bool OpenWithDefaultApp(string filePath)
+        => OpenWithDefaultAppCore(filePath, _defaultAppLauncher);
+
+    internal static bool OpenWithDefaultAppCore(string filePath, Func<ProcessStartInfo, bool> launcher)
+    {
+        ArgumentNullException.ThrowIfNull(launcher);
+
+        try
+        {
+            string? fullPath = NormalizePath(filePath);
+            if (fullPath == null || !AppConstants.IsSafeToOpenWithDefaultApp(fullPath))
+                return false;
+
+            if (!IsRegularExistingFile(fullPath))
+                return false;
+
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = fullPath,
+                UseShellExecute = true,
+                ErrorDialog = false
+            };
+
+            return launcher(startInfo);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("安全打开默认应用失败：{0}", ex.Message);
+            return false;
+        }
+    }
+
+    internal static bool IsRegularExistingFile(string fullPath)
+    {
+        try
+        {
+            if (!File.Exists(fullPath))
+                return false;
+
+            FileAttributes attrs = File.GetAttributes(fullPath);
+            return (attrs & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    private static bool DefaultStartProcess(ProcessStartInfo startInfo)
+    {
+        using Process? process = Process.Start(startInfo);
+        return true;
     }
 
     internal static string BuildShellPreviewCachePath(

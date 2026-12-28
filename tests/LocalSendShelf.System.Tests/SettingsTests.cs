@@ -62,6 +62,33 @@ public sealed class SettingsTests
         Assert.Equal(new AppSettings(), new JsonSettingsStore(file).Load());
     }
 
+    [Fact]
+    public void GroupLivePhotos_RoundTripsFalseAndDefaultsLegacyJsonToTrue()
+    {
+        using var dir = new TempDirectory();
+        var file = dir.FilePath("settings.json");
+        var store = new JsonSettingsStore(file);
+
+        var disabled = new AppSettings { GroupLivePhotos = false, AutoHideSeconds = 12 };
+        store.Save(disabled);
+        AppSettings reloaded = new JsonSettingsStore(file).Load();
+        Assert.False(reloaded.GroupLivePhotos);
+        Assert.Equal(12, reloaded.AutoHideSeconds);
+
+        // Legacy v1.0.0 settings.json omitting GroupLivePhotos must default to true.
+        File.WriteAllText(file, """
+            {
+              "AutoPopupOnArrival": true,
+              "AutoHideSeconds": 15,
+              "IncludeNonImageFiles": true
+            }
+            """);
+        AppSettings legacy = new JsonSettingsStore(file).Load();
+        Assert.True(legacy.GroupLivePhotos);
+        Assert.Equal(15, legacy.AutoHideSeconds);
+        Assert.True(legacy.IncludeNonImageFiles);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
