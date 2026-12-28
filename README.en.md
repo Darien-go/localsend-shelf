@@ -11,6 +11,7 @@
 </p>
 
 <p>
+  <a href="https://github.com/Darien-go/localsend-shelf/releases/latest"><img src="https://img.shields.io/github/v/release/Darien-go/localsend-shelf?style=flat-square&color=0F766E&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Windows%2011-x64-0F766E?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11 x64" />
   <img src="https://img.shields.io/badge/.NET-10%20LTS-0F766E?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 10 LTS" />
   <img src="https://img.shields.io/badge/UI-English%20%2F%20中文-14B8A6?style=flat-square" alt="Bilingual EN / ZH" />
@@ -44,6 +45,7 @@
 
 ## Key Features
 
+- **100% offline & local-only**: **Zero network requests, zero telemetry, zero uploads** — discovery, decoding, conversion, and caching all stay strictly on your PC.
 - **Focus-safe & calm**: Lives in the system tray (never the taskbar), zero accidental screen-edge triggers, and automatically suppresses popups during fullscreen apps or presentations.
 - **Zero-config discovery**: Automatically detects standard, portable, and Microsoft Store (MSIX) LocalSend installations — including redirected Windows Downloads folders on non-`C:` drives.
 - **Instant Apple HEIC compatibility**: Single-pass clipboard copy (`Ctrl+V`) and clean drag-out sRGB JPEG conversion (original filename preserved, no hash suffixes), even without paid Microsoft HEVC codecs.
@@ -64,12 +66,33 @@
 
 ## Quick Start
 
-Two portable Windows 11 (x64) archives are published on **GitHub Releases** (zero third-party native DLLs, shipped with UTF-8 no-BOM `SHA256SUMS.txt` and full upstream licenses):
+Two portable Windows 11 (x64) archives are published on [**GitHub Releases (Latest)**](https://github.com/Darien-go/localsend-shelf/releases/latest) (zero third-party native DLLs, shipped with UTF-8 no-BOM `SHA256SUMS.txt` and full upstream licenses):
 
 | Package | Size | Best for | Notes |
 | :--- | :---: | :--- | :--- |
 | **Portable (Recommended)**<br/>`LocalSendShelf-v*-win-x64-portable.zip` | ~67 MB | **Most Windows 11 users (including ARM64 via Prism)** | Bundles `.NET 10` runtime — unzip and run |
 | **Lightweight Single-File**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.72 MB | Developers with x64 `.NET 10 Desktop Runtime` installed | Uses system runtime — single `LocalSendShelf.exe` |
+
+Verify the download checksum in Windows PowerShell against `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\LocalSendShelf-v1.0.0-win-x64-portable.zip -Algorithm SHA256
+```
+
+<details>
+<summary><b>Install with an AI Agent (Claude Code / Antigravity / Codex / Cursor)</b></summary>
+
+```text
+Please safely install (or upgrade) the open-source Windows 11 app LocalSend Shelf on this PC by following these steps strictly:
+
+1. Official source only: Fetch the latest release exclusively from https://github.com/Darien-go/localsend-shelf/releases/latest (never use third-party mirrors).
+2. Choose the right archive: If `$env:PROCESSOR_ARCHITECTURE` is ARM64, download `*-win-x64-portable.zip` (~67 MB). On AMD64/x64, run `dotnet --list-runtimes` and pick `*-win-x64-lightweight.zip` (~0.72 MB) only if x64 `Microsoft.WindowsDesktop.App 10.x` is already installed; otherwise pick `*-win-x64-portable.zip`.
+3. Verify integrity: Download `SHA256SUMS.txt` from the same release and strictly verify the archive's SHA-256 hash using `Get-FileHash`; abort immediately on any mismatch.
+4. Stop existing instance, extract & unblock: Gracefully stop any running `LocalSendShelf` process, extract the archive to `%LOCALAPPDATA%\Programs\LocalSendShelf` (never touch my personal files), and — only after SHA-256 verification succeeds — run `Get-ChildItem -Path "$env:LOCALAPPDATA\Programs\LocalSendShelf" -Recurse | Unblock-File` to remove the `Zone.Identifier` download mark (or tell me to click "More info -> Run anyway" if SmartScreen appears).
+5. Launch detached via Explorer: Start `%LOCALAPPDATA%\Programs\LocalSendShelf\LocalSendShelf.exe` via `explorer.exe` so the tray app stays alive after this session ends, wait 2 seconds to confirm the process is running, and tell me the installed version and how to find the tray icon.
+```
+
+</details>
 
 ### First launch & uninstall
 1. Unzip anywhere and double-click `LocalSendShelf.exe`. Because this is an unsigned indie open-source app, click **More info → Run anyway** on the blue Windows SmartScreen prompt once.
@@ -92,6 +115,13 @@ dotnet test LocalSendShelf.sln -c Release --no-build
 ```
 
 ---
+
+## Documentation
+
+- [Architecture & Design (`docs/ARCHITECTURE.md`, Chinese)](docs/ARCHITECTURE.md)
+- [AI Agent Install Prompts (`docs/AI-INSTALL-PROMPTS.md`, Chinese)](docs/AI-INSTALL-PROMPTS.md)
+- [v1.0.0 Release Notes (`docs/RELEASE-NOTES-v1.0.0.md`)](docs/RELEASE-NOTES-v1.0.0.md)
+- [Third-Party Notices (`THIRD-PARTY-NOTICES.md`)](THIRD-PARTY-NOTICES.md)
 
 ## License & Notices
 

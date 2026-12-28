@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-    throw "Invalid Version format: '$Version'. Expected semantic version like 0.5.0."
+    throw "Invalid Version format: '$Version'. Expected semantic version like 1.0.0."
 }
 if ($Runtime -notin @("win-x64")) {
     throw "Unsupported Runtime: '$Runtime'. This project targets x64; allowed value: win-x64."

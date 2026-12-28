@@ -16,9 +16,9 @@
 1. 来源限定：只从官方 GitHub 仓库 https://github.com/Darien-go/localsend-shelf/releases/latest 获取最新版本（绝不使用第三方镜像或不明下载站）。
 2. 自动判断架构并选对安装包：
    - 先检查系统架构（如 `$env:PROCESSOR_ARCHITECTURE`）：若为 ARM64，直接选择离线免环境便携版 `LocalSendShelf-v*-win-x64-portable.zip`（避免误判 ARM64 版 .NET 运行时导致 x64 轻量版缺库）。
-   - 若为 AMD64/x64，运行 `dotnet --list-runtimes` 检查是否已安装 x64 版 `Microsoft.WindowsDesktop.App 10.x`：已安装则下载超轻量单文件版 `LocalSendShelf-v*-win-x64-lightweight.zip`（约 0.6 MB），未安装或无 `dotnet` 命令则下载离线免环境便携版 `LocalSendShelf-v*-win-x64-portable.zip`（约 67 MB，开箱即用，无需替我装运行时）。
+   - 若为 AMD64/x64，运行 `dotnet --list-runtimes` 检查是否已安装 x64 版 `Microsoft.WindowsDesktop.App 10.x`：已安装则下载超轻量单文件版 `LocalSendShelf-v*-win-x64-lightweight.zip`（约 0.72 MB），未安装或无 `dotnet` 命令则下载离线免环境便携版 `LocalSendShelf-v*-win-x64-portable.zip`（约 67 MB，开箱即用，无需替我装运行时）。
 3. 完整性校验：同时下载同一 Release 下的 `SHA256SUMS.txt`，计算压缩包的 SHA-256 并严格比对；如不一致立即中止并告知我。
-4. 升级前先停旧进程再解压：先检查是否有正在运行的 `LocalSendShelf` 进程，如有则先优雅退出（等待文件句柄释放），再将压缩包解压到 `%LOCALAPPDATA%\Programs\LocalSendShelf`（绝不删除或改动我的个人照片目录），并告诉我安装路径与版本号。
+4. 升级前先停旧进程再解压并移除下载标记：先检查是否有正在运行的 `LocalSendShelf` 进程，如有则先优雅退出（等待文件句柄释放），再将压缩包解压到 `%LOCALAPPDATA%\Programs\LocalSendShelf`（绝不删除或改动我的个人照片目录）；确认 SHA-256 一致后对解压目录执行 `Get-ChildItem -Path "$env:LOCALAPPDATA\Programs\LocalSendShelf" -Recurse | Unblock-File` 移除下载标记 `Zone.Identifier`（若首次运行仍弹出蓝色 SmartScreen 安全提示，告知我点「更多信息」→「仍要运行」即可），并告诉我安装路径与版本号。
 5. 通过资源管理器脱钩启动并验活：不要直接用子进程启动后让工具会话回收它，请通过 `explorer.exe`（或 WScript/Shell.Application）委托 Windows 资源管理器独立拉起 `%LOCALAPPDATA%\Programs\LocalSendShelf\LocalSendShelf.exe`，等待 2 秒后确认进程仍在后台存活，然后用一句大白话告诉我怎么在右下角 `^` 托盘区找到青绿色图标以及如何开启开机自启。
 ```
 
@@ -33,7 +33,7 @@
 
 1. 优先官方通道：先检查本机是否已有 `LocalSend`，如未安装，优先通过 Windows 官方包管理器执行：
    `winget install --id LocalSend.LocalSend --exact --source winget --accept-package-agreements --accept-source-agreements`
-2. 备用官方源：如果 `winget` 不可用或下载失败，请从 LocalSend 官方 GitHub 仓库 `https://github.com/localsend/localsend/releases/latest` 获取最新的 Windows x64 安装包（`.exe`）或绿色版（`.zip`），先向我展示版本号与下载链接后再安装（绝不使用第三方下载站）。
+2. 备用官方源：如果 `winget` 不可用或下载失败，请从 LocalSend 官方 GitHub 仓库 `https://github.com/localsend/localsend/releases/latest` 获取最新的 Windows x64 安装包（`.exe`）或绿色版（`.zip`），先向我展示版本号与下载链接后再安装（绝不使用第三方下载站）；若使用绿色压缩包，核验官方来源并解压后可执行 `Unblock-File` 移除下载标记 `Zone.Identifier`（如首次启动遇 SmartScreen 提示则告知我点「更多信息」→「仍要运行」）。
 3. 核查接收目录：安装完成后帮我启动一次 LocalSend，确认正常运行，并告知我它的实际文件接收目录（注意识别我可能迁移到非 C 盘的 Windows 系统下载目录）。
 4. 手机端配对提示：最后用简洁的话提醒我在 iPhone（App Store）或安卓端下载官方 LocalSend App，并确保手机和电脑连接在同一个 Wi-Fi 下即可秒传文件。
 ```
@@ -52,8 +52,8 @@
 
 第二步：安全安装 / 升级 LocalSend Shelf
 - 访问官方发布页 `https://github.com/Darien-go/localsend-shelf/releases/latest`；
-- 仅在 AMD64/x64 且已安装 x64 版 `Microsoft.WindowsDesktop.App 10.x` 时选择 `*-win-x64-lightweight.zip`，其余情况（包括无 .NET 10 或 ARM64 设备）一律选择离线免环境版 `*-win-x64-portable.zip`；
-- 同时下载 `SHA256SUMS.txt` 严格校验压缩包 SHA-256；校验通过后先关闭旧版 `LocalSendShelf` 进程（如有），再解压至 `%LOCALAPPDATA%\Programs\LocalSendShelf`；
+- 仅在 AMD64/x64 且已安装 x64 版 `Microsoft.WindowsDesktop.App 10.x` 时选择 `*-win-x64-lightweight.zip`（约 0.72 MB），其余情况（包括无 .NET 10 或 ARM64 设备）一律选择离线免环境版 `*-win-x64-portable.zip`（约 67 MB）；
+- 同时下载 `SHA256SUMS.txt` 严格校验压缩包 SHA-256；校验通过后先关闭旧版 `LocalSendShelf` 进程（如有），解压至 `%LOCALAPPDATA%\Programs\LocalSendShelf`，并执行 `Get-ChildItem -Path "$env:LOCALAPPDATA\Programs\LocalSendShelf" -Recurse | Unblock-File` 移除下载标记 `Zone.Identifier`（若首次运行仍遇 SmartScreen 提示，告知我点「更多信息」→「仍要运行」即可）；
 - 通过 `explorer.exe` 委托 Windows 资源管理器脱钩启动 `LocalSendShelf.exe`，等待 2 秒确认它在后台常驻存活。
 
 第三步：验收汇报

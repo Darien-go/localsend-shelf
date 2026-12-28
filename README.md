@@ -11,6 +11,7 @@
 </p>
 
 <p>
+  <a href="https://github.com/Darien-go/localsend-shelf/releases/latest"><img src="https://img.shields.io/github/v/release/Darien-go/localsend-shelf?style=flat-square&color=0F766E&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Windows%2011-x64-0F766E?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11 x64" />
   <img src="https://img.shields.io/badge/.NET-10%20LTS-0F766E?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 10 LTS" />
   <img src="https://img.shields.io/badge/UI-中文%20%2F%20English-14B8A6?style=flat-square" alt="Bilingual ZH / EN" />
@@ -44,6 +45,7 @@
 
 ## 核心体验
 
+- **纯本地离线运行**：**零联网请求、零遥测、不上传任何文件**，全部探测、解码与转换均在本机完成。
 - **不打扰桌面**：纯托盘常驻不占任务栏，绝无屏幕边缘误触；新文件到达静默滑出，全屏应用自动免打扰。
 - **开箱自动探测**：支持普通版、便携版与 Microsoft Store 版 LocalSend，自动跟随迁至非 C 盘的系统下载目录。
 - **苹果 HEIC 秒兼容**：单次解码快速复制到剪贴板，按住拖出标准 sRGB JPG，不带哈希乱码尾缀。
@@ -66,12 +68,18 @@
 
 <img src="docs/assets/install-guide.png" alt="LocalSend Shelf 三步安装与选包指南" width="100%" />
 
-在 **GitHub Releases** 提供两个 Windows 11 (x64) 绿色免安装版本（无第三方原生 DLL，附无 BOM `SHA256SUMS.txt` 与全部开源许可）：
+前往 [**GitHub Releases（最新版下载）**](https://github.com/Darien-go/localsend-shelf/releases/latest) 获取两个 Windows 11 (x64) 绿色免安装版本（无第三方原生 DLL，附无 BOM `SHA256SUMS.txt` 与全部开源许可）：
 
 | 版本 | 体积 | 适用人群 | 说明 |
 | :--- | :---: | :--- | :--- |
 | **离线免环境便携版**（推荐）<br/>`LocalSendShelf-v*-win-x64-portable.zip` | ~67 MB | **绝大多数 Windows 11 用户（含 ARM64 转译）** | 自包含 `.NET 10` 运行时，解压双击即用 |
 | **超轻量单文件版**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.72 MB | 已装 x64 `.NET 10 Desktop Runtime` 的开发者 | 复用系统运行时，仅单个 `LocalSendShelf.exe` |
+
+下载后可使用 Windows 原生 PowerShell 一行核对 SHA-256（与同版本 `SHA256SUMS.txt` 比对）：
+
+```powershell
+Get-FileHash .\LocalSendShelf-v1.0.0-win-x64-portable.zip -Algorithm SHA256
+```
 
 ### 懒人捷径：复制提示词让 AI 助手帮你安全装好
 
@@ -84,9 +92,9 @@
 请帮我在当前 Windows 11 电脑上下载并安全安装（或无损升级）开源工具 LocalSend Shelf。请严格按以下步骤执行：
 
 1. 来源限定：只从官方 GitHub 仓库 https://github.com/Darien-go/localsend-shelf/releases/latest 获取最新版本（绝不使用第三方镜像）。
-2. 自动选包：若本机为 ARM64 架构直接下载 `*-win-x64-portable.zip`；若为 x64 架构先检查 `dotnet --list-runtimes` 是否已有 x64 版 `Microsoft.WindowsDesktop.App 10.x`，有则下载 `*-win-x64-lightweight.zip`，没有则下载免环境便携版 `*-win-x64-portable.zip`。
+2. 自动选包：若本机为 ARM64 架构直接下载 `*-win-x64-portable.zip`（约 67 MB）；若为 x64 架构先检查 `dotnet --list-runtimes` 是否已有 x64 版 `Microsoft.WindowsDesktop.App 10.x`，有则下载 `*-win-x64-lightweight.zip`（约 0.72 MB），没有则下载免环境便携版 `*-win-x64-portable.zip`。
 3. 完整性校验：同时下载同版本 `SHA256SUMS.txt` 并严格核对压缩包 SHA-256，不一致则立即中止。
-4. 停旧进程并解压：如有正在运行的 `LocalSendShelf` 进程先优雅退出，再解压到 `%LOCALAPPDATA%\Programs\LocalSendShelf`（绝不改动我的个人文件目录）。
+4. 停旧进程并解压：如有正在运行的 `LocalSendShelf` 进程先优雅退出，再解压到 `%LOCALAPPDATA%\Programs\LocalSendShelf`（绝不改动我的个人文件目录）；确认 SHA-256 一致后对解压目录执行 `Get-ChildItem -Recurse | Unblock-File` 移除下载标记 `Zone.Identifier`（若首次运行仍遇 SmartScreen 提示，告知我点「更多信息」→「仍要运行」即可）。
 5. 资源管理器脱钩启动：通过 `explorer.exe` 独立拉起 `LocalSendShelf.exe`，等 2 秒确认进程常驻存活后，告诉我如何在右下角 `^` 托盘区找到图标及开启开机自启。
 ```
 
@@ -112,7 +120,7 @@
 请帮我在当前 Windows 11 电脑上安全配齐 LocalSend（电脑端）和 LocalSend Shelf（桌面中转架），只走官方渠道、不触碰我的个人文件：
 
 1. 安装 LocalSend：检查是否已装，未装则优先用 `winget install --id LocalSend.LocalSend --exact --source winget --accept-package-agreements --accept-source-agreements` 安装（无 winget 则走官方 GitHub `localsend/localsend` 最新 Windows x64 Release）。
-2. 安装 / 升级 LocalSend Shelf：从 `https://github.com/Darien-go/localsend-shelf/releases/latest` 仅在 x64 且已有 x64 `.NET 10 Desktop Runtime` 时选 `lightweight.zip`，其余选 `portable.zip`；下载 `SHA256SUMS.txt` 严格校验哈希通过后先退出旧进程，解压至 `%LOCALAPPDATA%\Programs\LocalSendShelf`，通过 `explorer.exe` 脱钩启动并确认后台存活。
+2. 安装 / 升级 LocalSend Shelf：从 `https://github.com/Darien-go/localsend-shelf/releases/latest` 仅在 x64 且已有 x64 `.NET 10 Desktop Runtime` 时选 `lightweight.zip`（约 0.72 MB），其余选 `portable.zip`（约 67 MB）；下载 `SHA256SUMS.txt` 严格校验哈希通过后先退出旧进程，解压至 `%LOCALAPPDATA%\Programs\LocalSendShelf`，执行 `Get-ChildItem -Recurse | Unblock-File` 移除下载标记 `Zone.Identifier`（若仍遇 SmartScreen 提示点「更多信息」→「仍要运行」），最后通过 `explorer.exe` 脱钩启动并确认后台存活。
 3. 用大白话告诉我两款软件的安装路径、实际接收目录，以及下一步如何用手机连同一 Wi-Fi 开始传文件。
 ```
 
@@ -142,10 +150,10 @@ dotnet test LocalSendShelf.sln -c Release --no-build
 
 ## 项目文档
 
-- [01-prd.md](docs/01-prd.md) — 产品需求与 6 条体验红线
-- [02-adr-tech-stack.md](docs/02-adr-tech-stack.md) — 技术选型与架构演进
-- [03-architecture-and-contracts.md](docs/03-architecture-and-contracts.md) — 模块边界与接口契约
-- [05-milestones-and-acceptance.md](docs/05-milestones-and-acceptance.md) — 里程碑与验收清单
+- [架构与设计说明 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
+- [AI 一键代装提示词 (`docs/AI-INSTALL-PROMPTS.md`)](docs/AI-INSTALL-PROMPTS.md)
+- [v1.0.0 发布说明 (`docs/RELEASE-NOTES-v1.0.0.md`)](docs/RELEASE-NOTES-v1.0.0.md)
+- [第三方开源许可 (`THIRD-PARTY-NOTICES.md`)](THIRD-PARTY-NOTICES.md)
 
 ## 开源协议与第三方专利提醒
 
