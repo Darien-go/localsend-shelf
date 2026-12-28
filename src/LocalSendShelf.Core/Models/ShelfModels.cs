@@ -17,9 +17,27 @@ public enum ShellPreviewKind
     Icon
 }
 
+public enum ShelfFileCategory
+{
+    All,
+    Image,
+    Video,
+    Document,
+    Other
+}
+
 public sealed record ShellPreviewResult(
     string PreviewPath,
     ShellPreviewKind Kind);
+
+public sealed record FileMediaMetadata(
+    TimeSpan? Duration = null,
+    int? PageCount = null,
+    int? VideoWidth = null,
+    int? VideoHeight = null)
+{
+    public bool HasAny => Duration.HasValue || PageCount.HasValue || (VideoWidth > 0 && VideoHeight > 0);
+}
 
 public sealed record ShelfItem
 {
@@ -37,6 +55,7 @@ public sealed record ShelfItem
                        || Extension.Equals(".heif", StringComparison.OrdinalIgnoreCase);
 
     public bool IsImage => AppConstants.IsSupportedImageExtension(Extension);
+    public ShelfFileCategory Category => AppConstants.GetFileCategory(Extension);
 
     public bool IsPinned { get; init; }
     public ShelfItemStatus Status { get; init; } = ShelfItemStatus.Pending;
@@ -44,6 +63,13 @@ public sealed record ShelfItem
     public string? CompatibleFilePath { get; init; }
     public int PixelWidth { get; init; }
     public int PixelHeight { get; init; }
+    public TimeSpan? MediaDuration { get; init; }
+    public int? DocumentPageCount { get; init; }
+    public string? LivePhotoVideoPath { get; init; }
+    public long LivePhotoVideoSizeBytes { get; init; }
+    public long LivePhotoVideoLastWriteUtcTicks { get; init; }
+    public string? LivePhotoVideoIdentityKey { get; init; }
+    public bool IsLivePhoto => !string.IsNullOrWhiteSpace(LivePhotoVideoPath);
     public string? ErrorMessage { get; init; }
 }
 
@@ -68,6 +94,7 @@ public sealed record AppSettings
     public bool LaunchAtStartup { get; init; } = false;
     public string UiLanguage { get; init; } = "auto";
     public bool IncludeNonImageFiles { get; init; } = true;
+    public bool GroupLivePhotos { get; init; } = true;
 
     // View-only auto-dismiss from Shelf panel (NEVER deletes or moves original files)
     public bool EnableAutoDismissFromShelf { get; init; } = true;

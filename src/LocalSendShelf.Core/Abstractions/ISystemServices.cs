@@ -145,6 +145,21 @@ public interface IFileSafetyService
         return string.IsNullOrWhiteSpace(path) ? null : new ShellPreviewResult(path, ShellPreviewKind.Icon);
     }
 
+    /// <summary>
+    /// Lightweight zero-heavy-dependency metadata probe: extracts video duration/dimensions via Windows Shell
+    /// property system (IShellItem2) or PDF page count via bounded stream scanning without loading large files.
+    /// </summary>
+    Task<FileMediaMetadata?> TryExtractMediaMetadataAsync(
+        string filePath,
+        CancellationToken ct = default)
+        => Task.FromResult<FileMediaMetadata?>(null);
+
+    /// <summary>
+    /// Safely open a non-executable local media/document file with its Windows default application.
+    /// Rejects executables, scripts, shortcuts, disk images, and missing files; returns true when launched.
+    /// </summary>
+    bool OpenWithDefaultApp(string filePath) => false;
+
     /// <summary>Safely move a file into the Windows Recycle Bin (undoable, never permanent delete).</summary>
     Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default);
 

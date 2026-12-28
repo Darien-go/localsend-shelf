@@ -76,5 +76,55 @@ public sealed class CoreContractTests
         Assert.True(defaults.AutoHideSeconds > 0);
         Assert.Equal("auto", defaults.UiLanguage);
         Assert.True(defaults.IncludeNonImageFiles);
+        Assert.True(defaults.GroupLivePhotos);
+    }
+
+    [Theory]
+    [InlineData(".heic", ShelfFileCategory.Image)]
+    [InlineData(".PNG", ShelfFileCategory.Image)]
+    [InlineData(".mp4", ShelfFileCategory.Video)]
+    [InlineData(".MOV", ShelfFileCategory.Video)]
+    [InlineData(".pdf", ShelfFileCategory.Document)]
+    [InlineData(".docx", ShelfFileCategory.Document)]
+    [InlineData(".zip", ShelfFileCategory.Other)]
+    [InlineData("", ShelfFileCategory.Other)]
+    public void FileCategory_MapsExtensionsConsistently(string extension, ShelfFileCategory expected)
+    {
+        Assert.Equal(expected, AppConstants.GetFileCategory(extension));
+    }
+
+    [Theory]
+    [InlineData(@"C:\Receive\clip.mp4", true)]
+    [InlineData(@"C:\Receive\report.pdf", true)]
+    [InlineData(@"C:\Receive\photo.heic", true)]
+    [InlineData(@"C:\Receive\notes.docx", true)]
+    [InlineData(@"C:\Receive\setup.exe", false)]
+    [InlineData(@"C:\Receive\run.bat", false)]
+    [InlineData(@"C:\Receive\script.ps1", false)]
+    [InlineData(@"C:\Receive\payload.vbs", false)]
+    [InlineData(@"C:\Receive\shortcut.lnk", false)]
+    [InlineData(@"C:\Receive\installer.msi", false)]
+    [InlineData(@"C:\Receive\disk.iso", false)]
+    [InlineData(@"C:\Receive\noextension", false)]
+    [InlineData("", false)]
+    public void IsSafeToOpenWithDefaultApp_BlocksExecutablesAndScripts(string path, bool expected)
+    {
+        Assert.Equal(expected, AppConstants.IsSafeToOpenWithDefaultApp(path));
+    }
+
+    [Theory]
+    [InlineData(".heic", true, false)]
+    [InlineData(".HEIF", true, false)]
+    [InlineData(".jpg", true, false)]
+    [InlineData(".jpeg", true, false)]
+    [InlineData(".png", false, false)]
+    [InlineData(".mov", false, true)]
+    [InlineData(".MOV", false, true)]
+    [InlineData(".mp4", false, false)]
+    public void LivePhotoExtensionHelpers_MatchAppleStillsAndMovCompanions(
+        string ext, bool expectedStill, bool expectedCompanion)
+    {
+        Assert.Equal(expectedStill, AppConstants.IsLivePhotoStillExtension(ext));
+        Assert.Equal(expectedCompanion, AppConstants.IsLivePhotoCompanionExtension(ext));
     }
 }
