@@ -514,7 +514,7 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
     }
 
     [Fact]
-    public void LivePhoto_RecycleRecyclesBothStillAndCompanionMov_AndRemoveWithAutoRecycleTracksBoth()
+    public void LivePhoto_RecycleRecyclesBothStillAndCompanionMov_AndManualRemoveNeverTracksForAutoRecycle()
     {
         string heic1 = Path.Combine(_receiveDir, "IMG_7001.HEIC");
         string mov1 = Path.Combine(_receiveDir, "IMG_7001.MOV");
@@ -567,13 +567,395 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
                 Assert.Contains(mov1, harness.FileSafety.RecycledPaths);
                 Assert.Equal(1, coordinator.Session.Count);
 
-                // Removing folded Live Photo card2 from shelf while B-tier auto-recycle is active tracks BOTH paths.
+                // P0-1: Manual Remove(recycle: false) must NEVER enqueue either still or companion MOV for B-tier auto-recycle.
                 await coordinator.Remove([card2], recycle: false);
                 Assert.Equal(0, coordinator.Session.Count);
-                Assert.True(coordinator.HiddenRecycleItems.ContainsKey(heic2));
-                Assert.True(coordinator.HiddenRecycleItems.ContainsKey(mov2));
-                Assert.Equal("vol:IMG_7002.HEIC", coordinator.HiddenRecycleItems[heic2].FileIdentityKey);
-                Assert.Equal("vol:IMG_7002.MOV", coordinator.HiddenRecycleItems[mov2].FileIdentityKey);
+                Assert.False(coordinator.HiddenRecycleItems.ContainsKey(heic2));
+                Assert.False(coordinator.HiddenRecycleItems.ContainsKey(mov2));
+                Assert.Empty(coordinator.HiddenRecycleItems);
+
+                // Persisted session.json must also contain neither file.
+                var snapshot = ShelfSession.LoadSnapshotFile(_sessionPath);
+                Assert.Equal(SnapshotLoadStatus.Loaded, snapshot.Status);
+                Assert.Empty(snapshot.Entries);
+            }
+        });
+    }
+
+    [Fact]
+    public void DismissExpiredFromShelfUi_TracksExpiredUnpinnedLivePhotoStillAndCompanionForAutoRecycle()
+    {
+        string heic = Path.Combine(_receiveDir, "IMG_EXP.HEIC");
+        string mov = Path.Combine(_receiveDir, "IMG_EXP.MOV");
+        string pinnedHeic = Path.Combine(_receiveDir, "IMG_KEEP.HEIC");
+        string pinnedMov = Path.Combine(_receiveDir, "IMG_KEEP.MOV");
+        File.WriteAllBytes(heic, [1, 2, 3]);
+        File.WriteAllBytes(mov, [4, 5, 6]);
+        File.WriteAllBytes(pinnedHeic, [7, 8, 9]);
+        File.WriteAllBytes(pinnedMov, [10, 11, 12]);
+
+        RunOnStaDispatcher(_ =>
+        {
+            var (coordinator, _) = CreateCoordinator(new AppSettings
+            {
+                WatchDirectory = _receiveDir,
+                IncludeNonImageFiles = true,
+                GroupLivePhotos = true,
+                EnableAutoDismissFromShelf = true,
+                AutoDismissAfterMinutes = 30,
+                EnableAutoRecycleOriginals = true,
+                AutoRecycleConfirmedByUser = true,
+                AutoRecycleAuthorizedDirectory = _receiveDir,
+                UiLanguage = UiStrings.ZhCn
+            });
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var expiredTime = DateTimeOffset.UtcNow.AddMinutes(-90);
+                coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic, 3, expiredTime, IsPinned: false, FileLastWriteUtcTicks: 100, FileIdentityKey: "vol:IMG_EXP.HEIC"),
+                    new PersistedShelfEntry(mov, 3, expiredTime.AddSeconds(1), IsPinned: false, FileLastWriteUtcTicks: 200, FileIdentityKey: "vol:IMG_EXP.MOV"),
+                    new PersistedShelfEntry(pinnedHeic, 3, expiredTime, IsPinned: true, FileLastWriteUtcTicks: 300, FileIdentityKey: "vol:IMG_KEEP.HEIC"),
+                    new PersistedShelfEntry(pinnedMov, 3, expiredTime.AddSeconds(1), IsPinned: true, FileLastWriteUtcTicks: 400, FileIdentityKey: "vol:IMG_KEEP.MOV")
+                ], 4, groupLivePhotos: true);
+
+                int dismissed = coordinator.DismissExpiredFromShelfUi();
+
+                Assert.Equal(1, dismissed);
+                Assert.Equal(1, coordinator.Session.Count);
+                Assert.Equal(pinnedHeic, coordinator.Session.Tracked.Single().Item.OriginalPath);
+
+                // Expired unpinned Live Photo still + companion MOV MUST be tracked in HiddenRecycleItems.
+                Assert.True(coordinator.HiddenRecycleItems.ContainsKey(heic));
+                Assert.True(coordinator.HiddenRecycleItems.ContainsKey(mov));
+                Assert.Equal("vol:IMG_EXP.HEIC", coordinator.HiddenRecycleItems[heic].FileIdentityKey);
+                Assert.Equal("vol:IMG_EXP.MOV", coordinator.HiddenRecycleItems[mov].FileIdentityKey);
+                Assert.False(coordinator.HiddenRecycleItems.ContainsKey(pinnedHeic));
+                Assert.False(coordinator.HiddenRecycleItems.ContainsKey(pinnedMov));
+            }
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public void ApplyLoadedSnapshot_StripsOutOfDirectoryAndNonMovLivePhotoCompanionPaths()
+    {
+        string outsideDir = Path.Combine(_tempDir, "Outside");
+        Directory.CreateDirectory(outsideDir);
+
+        string heicOutside = Path.Combine(_receiveDir, "IMG_OUT.HEIC");
+        string movOutside = Path.Combine(outsideDir, "IMG_OUT.MOV");
+        string heicBadExt = Path.Combine(_receiveDir, "IMG_BAD.HEIC");
+        string exeInside = Path.Combine(_receiveDir, "IMG_BAD.exe");
+        string heicValid = Path.Combine(_receiveDir, "IMG_OK.HEIC");
+        string movValid = Path.Combine(_receiveDir, "IMG_OK.MOV");
+
+        File.WriteAllBytes(heicOutside, [1]);
+        File.WriteAllBytes(movOutside, [2]);
+        File.WriteAllBytes(heicBadExt, [3]);
+        File.WriteAllBytes(exeInside, [4]);
+        File.WriteAllBytes(heicValid, [5]);
+        File.WriteAllBytes(movValid, [6]);
+
+        var now = DateTimeOffset.UtcNow;
+        ShelfSession.SaveSnapshotFile(_sessionPath,
+        [
+            new PersistedShelfEntry(heicOutside, 1, now, false, false, 10, "vol:1", movOutside, 1, 11, "vol:out"),
+            new PersistedShelfEntry(heicBadExt, 1, now.AddSeconds(1), false, false, 12, "vol:2", exeInside, 1, 13, "vol:exe"),
+            new PersistedShelfEntry(heicValid, 1, now.AddSeconds(2), false, false, 14, "vol:3", movValid, 1, 15, "vol:ok")
+        ]);
+
+        RunOnStaDispatcher(_ =>
+        {
+            var (coordinator, _) = CreateCoordinator();
+            using (coordinator)
+            {
+                coordinator.Start();
+
+                Assert.Equal(3, coordinator.Session.Count);
+
+                var outCard = coordinator.Session.Tracked.Single(p => p.Item.OriginalPath == heicOutside);
+                Assert.False(outCard.Item.IsLivePhoto);
+                Assert.Null(outCard.Item.LivePhotoVideoPath);
+                Assert.Equal(0, outCard.Item.LivePhotoVideoSizeBytes);
+                Assert.Equal(0, outCard.Item.LivePhotoVideoLastWriteUtcTicks);
+                Assert.Null(outCard.Item.LivePhotoVideoIdentityKey);
+
+                var badExtCard = coordinator.Session.Tracked.Single(p => p.Item.OriginalPath == heicBadExt);
+                Assert.False(badExtCard.Item.IsLivePhoto);
+                Assert.Null(badExtCard.Item.LivePhotoVideoPath);
+                Assert.Equal(0, badExtCard.Item.LivePhotoVideoSizeBytes);
+                Assert.Null(badExtCard.Item.LivePhotoVideoIdentityKey);
+
+                var okCard = coordinator.Session.Tracked.Single(p => p.Item.OriginalPath == heicValid);
+                Assert.True(okCard.Item.IsLivePhoto);
+                Assert.Equal(movValid, okCard.Item.LivePhotoVideoPath);
+            }
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public void PumpArrivals_AutoResetsCategoryFilterToAllWhenNewFileArrivesInDifferentCategory()
+    {
+        string mp4Path = Path.Combine(_receiveDir, "video1.mp4");
+        string jpgPath = Path.Combine(_receiveDir, "photo1.jpg");
+        string mp4Path2 = Path.Combine(_receiveDir, "video2.mp4");
+        File.WriteAllBytes(mp4Path, [1, 2]);
+        File.WriteAllBytes(jpgPath, [3, 4]);
+        File.WriteAllBytes(mp4Path2, [5, 6]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(mp4Path, 2, now, false),
+                    new PersistedShelfEntry(Path.Combine(_receiveDir, "seed.pdf"), 2, now.AddSeconds(1), false)
+                ], 4);
+
+                coordinator.SetCategoryFilter(ShelfFileCategory.Video);
+                Assert.Equal(ShelfFileCategory.Video, coordinator.Session.ActiveFilter);
+
+                // Arriving another video keeps Video filter active.
+                harness.FileWatcher.RaiseArrived(mp4Path2, 2, now.AddSeconds(2));
+                await WaitUntilAsync(() => coordinator.Session.Count == 3);
+                Assert.Equal(ShelfFileCategory.Video, coordinator.Session.ActiveFilter);
+
+                // Arriving an image while filter is Video auto-resets filter to All.
+                harness.FileWatcher.RaiseArrived(jpgPath, 2, now.AddSeconds(3));
+                await WaitUntilAsync(() => coordinator.Session.Count == 4);
+                Assert.Equal(ShelfFileCategory.All, coordinator.Session.ActiveFilter);
+            }
+        });
+    }
+
+    [Fact]
+    public void LivePhoto_DisablingGroupLivePhotosUnfoldsExistingCards_AndManualSplitSurvivesRestart()
+    {
+        string heic1 = Path.Combine(_receiveDir, "IMG_TOGGLE.HEIC");
+        string mov1 = Path.Combine(_receiveDir, "IMG_TOGGLE.MOV");
+        string heic2 = Path.Combine(_receiveDir, "IMG_MANUAL.HEIC");
+        string mov2 = Path.Combine(_receiveDir, "IMG_MANUAL.MOV");
+        File.WriteAllBytes(heic1, [1, 2, 3]);
+        File.WriteAllBytes(mov1, [4, 5, 6]);
+        File.WriteAllBytes(heic2, [7, 8, 9]);
+        File.WriteAllBytes(mov2, [10, 11, 12]);
+
+        // Part 1: Toggling GroupLivePhotos from true -> false unfolds existing folded cards and enqueues MOV decode.
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator(new AppSettings
+            {
+                WatchDirectory = _receiveDir,
+                IncludeNonImageFiles = true,
+                GroupLivePhotos = true,
+                UiLanguage = UiStrings.ZhCn
+            });
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic1, 3, now, false),
+                    new PersistedShelfEntry(mov1, 3, now.AddSeconds(1), false)
+                ], 4, groupLivePhotos: true);
+
+                Assert.Equal(1, coordinator.Session.Count);
+                Assert.True(coordinator.Session.Tracked.Single().Item.IsLivePhoto);
+
+                coordinator.SaveSettings(harness.SettingsStore.Current with { GroupLivePhotos = false }, _receiveDir);
+
+                Assert.Equal(2, coordinator.Session.Count);
+                Assert.DoesNotContain(coordinator.Session.Tracked, p => p.Item.IsLivePhoto);
+                await WaitUntilAsync(() => harness.FileSafety.ShellPreviewRequestedPaths.Contains(mov1));
+            }
+        });
+
+        // Part 2: Restoring a persisted folded entry while GroupLivePhotos == false unfolds it during restore.
+        var restoreNow = DateTimeOffset.UtcNow;
+        ShelfSession.SaveSnapshotFile(_sessionPath,
+        [
+            new PersistedShelfEntry(heic1, 3, restoreNow, false, false, 100, "vol:h1", mov1, 3, 200, "vol:m1")
+        ]);
+
+        RunOnStaDispatcher(_ =>
+        {
+            var (coordinator, _) = CreateCoordinator(new AppSettings
+            {
+                WatchDirectory = _receiveDir,
+                IncludeNonImageFiles = true,
+                GroupLivePhotos = false,
+                UiLanguage = UiStrings.ZhCn
+            });
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                Assert.Equal(2, coordinator.Session.Count);
+                Assert.DoesNotContain(coordinator.Session.Tracked, p => p.Item.IsLivePhoto);
+                Assert.Contains(coordinator.Session.Tracked, p => p.Item.OriginalPath == heic1);
+                Assert.Contains(coordinator.Session.Tracked, p => p.Item.OriginalPath == mov1);
+            }
+            return Task.CompletedTask;
+        });
+
+        // Part 3: Manually splitting a Live Photo persists split state across restart even with GroupLivePhotos == true.
+        File.Delete(_sessionPath);
+        RunOnStaDispatcher(_ =>
+        {
+            var (coordinator, _) = CreateCoordinator(new AppSettings
+            {
+                WatchDirectory = _receiveDir,
+                IncludeNonImageFiles = true,
+                GroupLivePhotos = true,
+                UiLanguage = UiStrings.ZhCn
+            });
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                var added = coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic2, 3, now, false),
+                    new PersistedShelfEntry(mov2, 3, now.AddSeconds(1), false)
+                ], 4, groupLivePhotos: true);
+                var liveCard = Assert.Single(added);
+                coordinator.SplitLivePhoto(liveCard);
+                Assert.Equal(2, coordinator.Session.Count);
+            } // Dispose flushes snapshot synchronously.
+            return Task.CompletedTask;
+        });
+
+        RunOnStaDispatcher(_ =>
+        {
+            var (coordinator, _) = CreateCoordinator(new AppSettings
+            {
+                WatchDirectory = _receiveDir,
+                IncludeNonImageFiles = true,
+                GroupLivePhotos = true,
+                UiLanguage = UiStrings.ZhCn
+            });
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                Assert.Equal(2, coordinator.Session.Count);
+                Assert.DoesNotContain(coordinator.Session.Tracked, p => p.Item.IsLivePhoto);
+                Assert.Contains(coordinator.Session.Tracked, p => p.Item.OriginalPath == heic2);
+                Assert.Contains(coordinator.Session.Tracked, p => p.Item.OriginalPath == mov2);
+            }
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public void LivePhoto_PartialRecycle_StillFailsCompanionSucceeds_DetachesLiveBadge()
+    {
+        string heic = Path.Combine(_receiveDir, "IMG_PARTIAL.HEIC");
+        string mov = Path.Combine(_receiveDir, "IMG_PARTIAL.MOV");
+        File.WriteAllBytes(heic, [1, 2, 3]);
+        File.WriteAllBytes(mov, [4, 5, 6]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            harness.FileSafety.MoveToRecycleBinResolver = path =>
+                path.EndsWith(".MOV", StringComparison.OrdinalIgnoreCase);
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                var liveCard = coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic, 3, now, false),
+                    new PersistedShelfEntry(mov, 3, now.AddSeconds(1), false)
+                ], 4, groupLivePhotos: true).Single();
+
+                Assert.True(liveCard.Item.IsLivePhoto);
+
+                await coordinator.Remove([liveCard], recycle: true);
+
+                // Still card survives, but LIVE badge is detached because companion MOV was recycled.
+                var surviving = Assert.Single(coordinator.Session.Tracked);
+                Assert.Equal(heic, surviving.Item.OriginalPath);
+                Assert.False(surviving.Item.IsLivePhoto);
+                Assert.Null(surviving.Item.LivePhotoVideoPath);
+                Assert.Equal("HEIC", surviving.TopLeftTagText);
+                Assert.Contains("部分原文件", coordinator.LastNotificationMessage);
+            }
+        });
+    }
+
+    [Fact]
+    public void AutoRecycleSweep_IncludesCompanionWithIdentityWhenStillLacksIdentity_AndDetachesZombieLiveBadge()
+    {
+        string heic = Path.Combine(_receiveDir, "IMG_SWEEP.HEIC");
+        string mov = Path.Combine(_receiveDir, "IMG_SWEEP.MOV");
+        File.WriteAllBytes(heic, [1, 2, 3]);
+        File.WriteAllBytes(mov, [4, 5, 6]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator(new AppSettings
+            {
+                WatchDirectory = _receiveDir,
+                IncludeNonImageFiles = true,
+                GroupLivePhotos = true,
+                EnableAutoRecycleOriginals = true,
+                AutoRecycleConfirmedByUser = true,
+                AutoRecycleAuthorizedDirectory = _receiveDir,
+                UiLanguage = UiStrings.ZhCn
+            });
+
+            harness.FileSafety.AutoRecycleSweepHandler = (items, _) =>
+            {
+                // Simulate B-tier recycling only the companion MOV.
+                foreach (var item in items)
+                {
+                    if (item.OriginalPath.Equals(mov, StringComparison.OrdinalIgnoreCase) && File.Exists(item.OriginalPath))
+                    {
+                        File.Delete(item.OriginalPath);
+                        return 1;
+                    }
+                }
+                return 0;
+            };
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var oldTime = DateTimeOffset.UtcNow.AddHours(-30);
+                // Still intentionally lacks identity, companion MOV has valid identity.
+                var liveCard = coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic, 3, oldTime, IsPinned: false, FileLastWriteUtcTicks: 0, FileIdentityKey: null),
+                    new PersistedShelfEntry(mov, 3, oldTime.AddSeconds(1), IsPinned: false, FileLastWriteUtcTicks: 500, FileIdentityKey: "vol:mov")
+                ], 4, groupLivePhotos: true).Single();
+
+                Assert.True(liveCard.Item.IsLivePhoto);
+
+                await coordinator.RunAutoRecycleSweepOnceAsync(CancellationToken.None);
+
+                // Snapshot sent to safety service must include companion MOV and NOT the identity-less still.
+                Assert.Contains(harness.FileSafety.LastSweepItems, i => i.OriginalPath == mov);
+                Assert.DoesNotContain(harness.FileSafety.LastSweepItems, i => i.OriginalPath == heic);
+
+                // Surviving visible still card must have its zombie LIVE badge detached.
+                var surviving = Assert.Single(coordinator.Session.Tracked);
+                Assert.Equal(heic, surviving.Item.OriginalPath);
+                Assert.False(surviving.Item.IsLivePhoto);
+                Assert.Null(surviving.Item.LivePhotoVideoPath);
             }
         });
     }
@@ -621,19 +1003,26 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
     }
 
     [Fact]
-    public void OpenItemWithDefaultApp_OpensSafeMediaAndBlocksExecutablesWithNotification()
+    public void OpenItemWithDefaultApp_OpensSafeMediaOffUiThread_BlocksUnsafeAndOutOfDirectoryPaths()
     {
+        string outsideDir = Path.Combine(_tempDir, "OutsideOpen");
+        Directory.CreateDirectory(outsideDir);
+
         string mp4Path = Path.Combine(_receiveDir, "clip.mp4");
         string pdfPath = Path.Combine(_receiveDir, "guide.pdf");
         string exePath = Path.Combine(_receiveDir, "setup.exe");
         string batPath = Path.Combine(_receiveDir, "script.bat");
+        string outsidePdfPath = Path.Combine(outsideDir, "secret.pdf");
+        string missingPdfPath = Path.Combine(_receiveDir, "missing.pdf");
         File.WriteAllBytes(mp4Path, [1]);
         File.WriteAllBytes(pdfPath, [2]);
         File.WriteAllBytes(exePath, [3]);
         File.WriteAllBytes(batPath, [4]);
+        File.WriteAllBytes(outsidePdfPath, [5]);
 
-        RunOnStaDispatcher(_ =>
+        RunOnStaDispatcher(async _ =>
         {
+            int uiThreadId = Environment.CurrentManagedThreadId;
             var (coordinator, harness) = CreateCoordinator();
             harness.FileSafety.OpenWithDefaultAppResult = true;
 
@@ -649,26 +1038,36 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
                     new PersistedShelfEntry(batPath, 1, now.AddSeconds(3), false)
                 ], 4);
 
-                Assert.True(coordinator.OpenItemWithDefaultApp(items[0]));
-                Assert.True(coordinator.OpenItemWithDefaultApp(items[1]));
+                Assert.True(await coordinator.OpenItemWithDefaultAppAsync(items[0]));
+                Assert.NotEqual(uiThreadId, harness.FileSafety.LastOpenThreadId);
+                Assert.True(await coordinator.OpenItemWithDefaultAppAsync(items[1]));
                 Assert.Equal([mp4Path, pdfPath], harness.FileSafety.OpenedDefaultAppPaths);
 
-                Assert.False(coordinator.OpenItemWithDefaultApp(items[2]));
+                // Blocked extension in ZH.
+                Assert.False(await coordinator.OpenItemWithDefaultAppAsync(items[2]));
                 Assert.Contains("出于安全考虑", coordinator.LastNotificationMessage);
 
+                // Blocked extension in EN (P2-2 accurate wording).
                 UiStrings.SetLanguage(UiStrings.EnUs);
-                Assert.False(coordinator.OpenItemWithDefaultApp(items[3]));
-                Assert.Contains("Blocked for safety", coordinator.LastNotificationMessage);
+                Assert.False(await coordinator.OpenItemWithDefaultAppAsync(items[3]));
+                Assert.Equal("Blocked for safety: this file type cannot be opened directly", coordinator.LastNotificationMessage);
 
-                // Blocked files must NEVER invoke IFileSafetyService.OpenWithDefaultApp.
+                // P0-2: Out-of-directory path with safe extension must be rejected without calling OpenWithDefaultApp.
+                Assert.False(await coordinator.OpenPathWithDefaultAppAsync(outsidePdfPath));
+                Assert.Equal("Blocked for safety: this file type cannot be opened directly", coordinator.LastNotificationMessage);
+
+                // Missing file fails fast without calling OpenWithDefaultApp.
+                Assert.False(await coordinator.OpenPathWithDefaultAppAsync(missingPdfPath));
+                Assert.Contains("Unable to open file", coordinator.LastNotificationMessage);
+
+                // Blocked/out-of-dir/missing files must NEVER invoke IFileSafetyService.OpenWithDefaultApp.
                 Assert.Equal([mp4Path, pdfPath], harness.FileSafety.OpenedDefaultAppPaths);
 
-                // Missing/failed launch notifies user gently.
+                // Background failure posts notification back to UI thread.
                 harness.FileSafety.OpenWithDefaultAppResult = false;
-                Assert.False(coordinator.OpenItemWithDefaultApp(items[0]));
+                Assert.False(await coordinator.OpenItemWithDefaultAppAsync(items[0]));
                 Assert.Contains("Unable to open file", coordinator.LastNotificationMessage);
             }
-            return Task.CompletedTask;
         });
     }
 
@@ -816,11 +1215,15 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
         public string? ShellPreviewResult { get; set; }
         public Func<string, ShellPreviewResult?>? ShellPreviewWithKindResolver { get; set; }
         public Func<string, FileMediaMetadata?>? MediaMetadataResolver { get; set; }
+        public Func<string, bool>? MoveToRecycleBinResolver { get; set; }
+        public Func<IReadOnlyList<ShelfItem>, AppSettings, int>? AutoRecycleSweepHandler { get; set; }
         public bool OpenWithDefaultAppResult { get; set; } = true;
+        public int LastOpenThreadId { get; private set; }
         public List<string> ShellPreviewRequestedPaths { get; } = [];
         public List<string> MediaMetadataRequestedPaths { get; } = [];
         public List<string> OpenedDefaultAppPaths { get; } = [];
         public List<string> RecycledPaths { get; } = [];
+        public List<ShelfItem> LastSweepItems { get; } = [];
 
         public string? CaptureFileIdentity(string filePath) => "vol:" + Path.GetFileName(filePath);
 
@@ -848,6 +1251,7 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
 
         public bool OpenWithDefaultApp(string filePath)
         {
+            LastOpenThreadId = Environment.CurrentManagedThreadId;
             OpenedDefaultAppPaths.Add(filePath);
             return OpenWithDefaultAppResult;
         }
@@ -855,10 +1259,15 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
         public Task<bool> MoveToRecycleBinAsync(string filePath, CancellationToken ct = default)
         {
             RecycledPaths.Add(filePath);
-            return Task.FromResult(true);
+            return Task.FromResult(MoveToRecycleBinResolver?.Invoke(filePath) ?? true);
         }
 
-        public Task<int> RunAutoRecycleSweepAsync(IEnumerable<ShelfItem> trackedItems, AppSettings settings, CancellationToken ct = default) => Task.FromResult(0);
+        public Task<int> RunAutoRecycleSweepAsync(IEnumerable<ShelfItem> trackedItems, AppSettings settings, CancellationToken ct = default)
+        {
+            LastSweepItems.Clear();
+            LastSweepItems.AddRange(trackedItems);
+            return Task.FromResult(AutoRecycleSweepHandler?.Invoke(LastSweepItems, settings) ?? 0);
+        }
         public void SetLaunchAtStartup(bool enabled, string executablePath) { }
         public void RevealInExplorer(string filePath) { }
         public void OpenFolder(string directoryPath) { }

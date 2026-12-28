@@ -488,7 +488,7 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
-                    <DockPanel Background="Transparent">
+                    <DockPanel x:Name="SwitchRoot" Background="Transparent">
                         <Border DockPanel.Dock="Right" x:Name="Track" Width="42" Height="22"
                                 Background="{DynamicResource SegmentTrack}" CornerRadius="11"
                                 BorderThickness="1" BorderBrush="{DynamicResource LineStrong}"
@@ -529,6 +529,10 @@
                             <Setter TargetName="Thumb" Property="Width" Value="15"/>
                             <Setter TargetName="Thumb" Property="Height" Value="15"/>
                         </MultiTrigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="SwitchRoot" Property="Opacity" Value="0.45"/>
+                            <Setter Property="Cursor" Value="Arrow"/>
+                        </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
