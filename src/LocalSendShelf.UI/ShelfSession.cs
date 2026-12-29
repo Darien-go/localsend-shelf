@@ -474,15 +474,24 @@ internal sealed class ShelfSession
         IEnumerable<PersistedShelfEntry> files,
         int windowSeconds,
         bool groupLivePhotos = true) =>
-        Add(files, windowSeconds, groupLivePhotos, out _);
+        Add(files, windowSeconds, groupLivePhotos, out _, out _);
 
     public List<PhotoViewModel> Add(
         IEnumerable<PersistedShelfEntry> files,
         int windowSeconds,
         bool groupLivePhotos,
-        out bool sessionMutated)
+        out bool sessionMutated) =>
+        Add(files, windowSeconds, groupLivePhotos, out sessionMutated, out _);
+
+    public List<PhotoViewModel> Add(
+        IEnumerable<PersistedShelfEntry> files,
+        int windowSeconds,
+        bool groupLivePhotos,
+        out bool sessionMutated,
+        out IReadOnlyList<PhotoViewModel> mutatedExisting)
     {
         var added = new List<PhotoViewModel>();
+        var mutatedCards = new List<PhotoViewModel>();
         sessionMutated = false;
 
         var orderedFiles = files.OrderBy(f => f.ArrivedAt).ToList();
@@ -518,6 +527,7 @@ internal sealed class ShelfSession
                             file.FileSizeBytes,
                             file.FileLastWriteUtcTicks,
                             file.FileIdentityKey);
+                        mutatedCards.Add(existingOwner);
                         sessionMutated = true;
                         continue;
                     }
@@ -560,6 +570,7 @@ internal sealed class ShelfSession
                             file.FileSizeBytes,
                             file.FileLastWriteUtcTicks,
                             file.FileIdentityKey);
+                        mutatedCards.Add(stillMatch);
                         sessionMutated = true;
                         continue;
                     }
@@ -601,6 +612,7 @@ internal sealed class ShelfSession
                     if (file.IsPinned && !previous.Item.IsPinned)
                     {
                         previous.TogglePin();
+                        mutatedCards.Add(previous);
                         sessionMutated = true;
                     }
                     continue;
@@ -646,8 +658,12 @@ internal sealed class ShelfSession
         if (sessionMutated)
             Rebuild();
 
+        mutatedExisting = mutatedCards.Where(Contains).Distinct().ToList();
         return added.Where(Contains).ToList();
     }
+
+    public PhotoViewModel? PromoteSurvivingLivePhotoCompanion(PhotoViewModel foldedPhoto) =>
+        SplitLivePhoto(foldedPhoto);
 
     public PhotoViewModel? SplitLivePhoto(PhotoViewModel photo)
     {

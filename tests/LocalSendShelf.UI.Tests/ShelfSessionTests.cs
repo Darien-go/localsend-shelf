@@ -820,4 +820,61 @@ public sealed class ShelfSessionTests : IDisposable
         Assert.Equal(2, session2.Count);
         Assert.DoesNotContain(session2.Tracked, p => p.Item.IsLivePhoto);
     }
+
+    [Fact]
+    public void Add_ReportsMutatedExistingCardWhenLivePhotoCompanionPairsOntoStill()
+    {
+        var session = new ShelfSession();
+        var t0 = DateTimeOffset.UtcNow.AddMinutes(-1);
+        string heic = Path.Combine(_tempDir, "PAIR_META.HEIC");
+        string mov = Path.Combine(_tempDir, "PAIR_META.MOV");
+
+        var stillCard = session.Add([new PersistedShelfEntry(heic, 2000, t0, false)], 4, groupLivePhotos: true).Single();
+
+        var added = session.Add(
+            [new PersistedShelfEntry(mov, 3000, t0.AddSeconds(2), false, FileLastWriteUtcTicks: 500, FileIdentityKey: "vol:mov")],
+            4,
+            groupLivePhotos: true,
+            out bool mutated,
+            out var mutatedExisting);
+
+        Assert.True(mutated);
+        Assert.Empty(added);
+        var affected = Assert.Single(mutatedExisting);
+        Assert.Same(stillCard, affected);
+        Assert.Equal(ShelfFileCategory.Image, affected.Item.Category);
+        Assert.True(affected.Item.IsLivePhoto);
+    }
+
+    [Fact]
+    public void PromoteSurvivingLivePhotoCompanion_PreservesArrivalTimeIdentityAndSplitState()
+    {
+        var session = new ShelfSession();
+        var arrivedAt = DateTimeOffset.UtcNow.AddHours(-25);
+        string heic = Path.Combine(_tempDir, "SURVIVE.HEIC");
+        string mov = Path.Combine(_tempDir, "SURVIVE.MOV");
+
+        var folded = session.Add(
+        [
+            new PersistedShelfEntry(heic, 2000, arrivedAt, IsPinned: false, FileLastWriteUtcTicks: 100, FileIdentityKey: "vol:heic"),
+            new PersistedShelfEntry(mov, 4500, arrivedAt.AddSeconds(1), IsPinned: false, FileLastWriteUtcTicks: 200, FileIdentityKey: "vol:mov")
+        ], 4, groupLivePhotos: true).Single();
+
+        var promoted = session.PromoteSurvivingLivePhotoCompanion(folded);
+        Assert.NotNull(promoted);
+        Assert.False(folded.Item.IsLivePhoto);
+        Assert.Null(folded.Item.LivePhotoVideoPath);
+
+        session.Remove([folded]);
+
+        var remaining = Assert.Single(session.Tracked);
+        Assert.Same(promoted, remaining);
+        Assert.Equal(mov, remaining.Item.OriginalPath);
+        Assert.Equal(4500, remaining.Item.FileSizeBytes);
+        Assert.Equal(arrivedAt, remaining.Item.ArrivedAt);
+        Assert.Equal(200, remaining.Item.FileLastWriteUtcTicks);
+        Assert.Equal("vol:mov", remaining.Item.FileIdentityKey);
+        Assert.Equal(ShelfFileCategory.Video, remaining.Item.Category);
+        Assert.True(remaining.IsLivePhotoSplit);
+    }
 }

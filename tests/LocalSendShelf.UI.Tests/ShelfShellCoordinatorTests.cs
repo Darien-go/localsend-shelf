@@ -1071,6 +1071,206 @@ public sealed class ShelfShellCoordinatorTests : IDisposable
         });
     }
 
+    [Fact]
+    public void PumpArrivals_LivePhotoCompanionPairing_AutoResetsCategoryFilterToAllWhenFoldedCardHidden()
+    {
+        string heic = Path.Combine(_receiveDir, "IMG_FILTER.HEIC");
+        string mov = Path.Combine(_receiveDir, "IMG_FILTER.MOV");
+        string pdf = Path.Combine(_receiveDir, "notes.pdf");
+        string heic2 = Path.Combine(_receiveDir, "IMG_FILTER2.HEIC");
+        string mov2 = Path.Combine(_receiveDir, "IMG_FILTER2.MOV");
+        string mp4 = Path.Combine(_receiveDir, "clip.mp4");
+        File.WriteAllBytes(heic, [1, 2, 3]);
+        File.WriteAllBytes(mov, [4, 5, 6]);
+        File.WriteAllBytes(pdf, [7, 8, 9]);
+        File.WriteAllBytes(heic2, [1, 2, 3]);
+        File.WriteAllBytes(mov2, [4, 5, 6]);
+        File.WriteAllBytes(mp4, [7, 8, 9]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            using (coordinator)
+            {
+                coordinator.Start();
+                var now = DateTimeOffset.UtcNow;
+                coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic, 3, now, false),
+                    new PersistedShelfEntry(pdf, 3, now.AddSeconds(1), false),
+                    new PersistedShelfEntry(heic2, 3, now.AddSeconds(2), false),
+                    new PersistedShelfEntry(mp4, 3, now.AddSeconds(3), false)
+                ], 10, groupLivePhotos: true);
+
+                // Case 1: Filter is Document -> companion .MOV arrives within 15s and folds into .HEIC -> filter resets to All.
+                coordinator.SetCategoryFilter(ShelfFileCategory.Document);
+                Assert.Equal(ShelfFileCategory.Document, coordinator.Session.ActiveFilter);
+
+                harness.FileWatcher.RaiseArrived(mov, 3, now.AddSeconds(4));
+
+                await WaitUntilAsync(() =>
+                    coordinator.Session.Tracked.Any(p => p.Item.OriginalPath == heic && p.Item.IsLivePhoto)
+                    && coordinator.Session.ActiveFilter == ShelfFileCategory.All);
+
+                Assert.Equal(ShelfFileCategory.All, coordinator.Session.ActiveFilter);
+                var pairedCard = coordinator.Session.Tracked.Single(p => p.Item.OriginalPath == heic);
+                Assert.True(pairedCard.Item.IsLivePhoto);
+                Assert.Contains(coordinator.Session.Rows.OfType<PhotoRow>(), r => r.Col0 == pairedCard || r.Col1 == pairedCard);
+
+                // Case 2: Filter is Video -> companion .MOV arrives within 15s and folds into .HEIC (Image card) -> filter resets to All.
+                coordinator.SetCategoryFilter(ShelfFileCategory.Video);
+                Assert.Equal(ShelfFileCategory.Video, coordinator.Session.ActiveFilter);
+
+                harness.FileWatcher.RaiseArrived(mov2, 3, now.AddSeconds(5));
+
+                await WaitUntilAsync(() =>
+                    coordinator.Session.Tracked.Any(p => p.Item.OriginalPath == heic2 && p.Item.IsLivePhoto)
+                    && coordinator.Session.ActiveFilter == ShelfFileCategory.All);
+
+                Assert.Equal(ShelfFileCategory.All, coordinator.Session.ActiveFilter);
+                var pairedCard2 = coordinator.Session.Tracked.Single(p => p.Item.OriginalPath == heic2);
+                Assert.Contains(coordinator.Session.Rows.OfType<PhotoRow>(), r => r.Col0 == pairedCard2 || r.Col1 == pairedCard2);
+            }
+        });
+    }
+
+    [Fact]
+    public void LivePhoto_PartialRecycle_StillSucceedsCompanionFails_PromotesSurvivingMovAndEnqueuesDecode()
+    {
+        string heic = Path.Combine(_receiveDir, "IMG_KEEP_MOV.HEIC");
+        string mov = Path.Combine(_receiveDir, "IMG_KEEP_MOV.MOV");
+        File.WriteAllBytes(heic, [1, 2, 3]);
+        File.WriteAllBytes(mov, [4, 5, 6, 7]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator();
+            harness.FileSafety.MoveToRecycleBinResolver = path =>
+            {
+                if (path.Equals(heic, StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Delete(path);
+                    return true;
+                }
+                return false;
+            };
+            harness.FileSafety.MediaMetadataResolver = path =>
+                path.Equals(mov, StringComparison.OrdinalIgnoreCase)
+                    ? new FileMediaMetadata(Duration: TimeSpan.FromSeconds(3))
+                    : null;
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var arrivedAt = DateTimeOffset.UtcNow.AddMinutes(-10);
+                var liveCard = coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic, 3, arrivedAt, IsPinned: false, FileLastWriteUtcTicks: 111, FileIdentityKey: "vol:heic"),
+                    new PersistedShelfEntry(mov, 4, arrivedAt.AddSeconds(1), IsPinned: false, FileLastWriteUtcTicks: 222, FileIdentityKey: "vol:mov")
+                ], 4, groupLivePhotos: true).Single();
+
+                Assert.True(liveCard.Item.IsLivePhoto);
+
+                await coordinator.Remove([liveCard], recycle: true);
+
+                Assert.False(File.Exists(heic));
+                Assert.True(File.Exists(mov));
+                Assert.DoesNotContain(coordinator.Session.Tracked, p => p.Item.OriginalPath == heic);
+
+                var survivingMov = Assert.Single(coordinator.Session.Tracked);
+                Assert.Equal(mov, survivingMov.Item.OriginalPath);
+                Assert.Equal(ShelfFileCategory.Video, survivingMov.Item.Category);
+                Assert.Equal(arrivedAt, survivingMov.Item.ArrivedAt);
+                Assert.Equal("vol:mov", survivingMov.Item.FileIdentityKey);
+                Assert.Equal(222, survivingMov.Item.FileLastWriteUtcTicks);
+                Assert.True(survivingMov.IsLivePhotoSplit);
+                Assert.Contains("部分原文件", coordinator.LastNotificationMessage);
+
+                await WaitUntilAsync(() =>
+                    harness.FileSafety.ShellPreviewRequestedPaths.Contains(mov)
+                    && survivingMov.MediaBadgeText == "0:03");
+            }
+        });
+    }
+
+    [Fact]
+    public void AutoRecycleSweep_StillRecycledCompanionSurvives_PromotesSurvivingMovForFutureSweeps()
+    {
+        string heic = Path.Combine(_receiveDir, "IMG_SWEEP_MOV.HEIC");
+        string mov = Path.Combine(_receiveDir, "IMG_SWEEP_MOV.MOV");
+        File.WriteAllBytes(heic, [1, 2, 3]);
+        File.WriteAllBytes(mov, [4, 5, 6, 7]);
+
+        RunOnStaDispatcher(async _ =>
+        {
+            var (coordinator, harness) = CreateCoordinator(new AppSettings
+            {
+                WatchDirectory = _receiveDir,
+                IncludeNonImageFiles = true,
+                GroupLivePhotos = true,
+                EnableAutoRecycleOriginals = true,
+                AutoRecycleConfirmedByUser = true,
+                AutoRecycleAuthorizedDirectory = _receiveDir,
+                UiLanguage = UiStrings.ZhCn
+            });
+
+            harness.FileSafety.AutoRecycleSweepHandler = (items, _) =>
+            {
+                // First sweep deletes only the still .HEIC and leaves .MOV on disk.
+                foreach (var item in items)
+                {
+                    if (item.OriginalPath.Equals(heic, StringComparison.OrdinalIgnoreCase) && File.Exists(item.OriginalPath))
+                    {
+                        File.Delete(item.OriginalPath);
+                        return 1;
+                    }
+                }
+                return 0;
+            };
+            harness.FileSafety.MediaMetadataResolver = path =>
+                path.Equals(mov, StringComparison.OrdinalIgnoreCase)
+                    ? new FileMediaMetadata(Duration: TimeSpan.FromSeconds(4))
+                    : null;
+
+            using (coordinator)
+            {
+                coordinator.Start();
+                var oldTime = DateTimeOffset.UtcNow.AddHours(-30);
+                var liveCard = coordinator.Session.Add(
+                [
+                    new PersistedShelfEntry(heic, 3, oldTime, IsPinned: false, FileLastWriteUtcTicks: 100, FileIdentityKey: "vol:heic"),
+                    new PersistedShelfEntry(mov, 4, oldTime.AddSeconds(1), IsPinned: false, FileLastWriteUtcTicks: 200, FileIdentityKey: "vol:mov")
+                ], 4, groupLivePhotos: true).Single();
+
+                Assert.True(liveCard.Item.IsLivePhoto);
+
+                await coordinator.RunAutoRecycleSweepOnceAsync(CancellationToken.None);
+
+                Assert.False(File.Exists(heic));
+                Assert.True(File.Exists(mov));
+                Assert.DoesNotContain(coordinator.Session.Tracked, p => p.Item.OriginalPath == heic);
+
+                var survivingMov = Assert.Single(coordinator.Session.Tracked);
+                Assert.Equal(mov, survivingMov.Item.OriginalPath);
+                Assert.Equal(ShelfFileCategory.Video, survivingMov.Item.Category);
+                Assert.Equal(oldTime, survivingMov.Item.ArrivedAt);
+                Assert.Equal("vol:mov", survivingMov.Item.FileIdentityKey);
+                Assert.Equal(200, survivingMov.Item.FileLastWriteUtcTicks);
+
+                await WaitUntilAsync(() =>
+                    harness.FileSafety.ShellPreviewRequestedPaths.Contains(mov)
+                    && survivingMov.MediaBadgeText == "0:04");
+
+                // Verify the promoted .MOV remains eligible in subsequent B-tier auto-recycle sweeps.
+                await coordinator.RunAutoRecycleSweepOnceAsync(CancellationToken.None);
+                var nextSweepMov = Assert.Single(harness.FileSafety.LastSweepItems, i => i.OriginalPath == mov);
+                Assert.Equal("vol:mov", nextSweepMov.FileIdentityKey);
+                Assert.Equal(200, nextSweepMov.FileLastWriteUtcTicks);
+                Assert.Equal(oldTime, nextSweepMov.ArrivedAt);
+            }
+        });
+    }
+
     private sealed class FakeHarness
     {
         public FakeImagePipeline ImagePipeline { get; } = new();

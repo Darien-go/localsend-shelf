@@ -980,7 +980,12 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                 if (!_sessionLoadedForActiveDirectory)
                     TryRecoverSessionForActiveDirectory(out _);
                 var eligible = files.Where(f => InActiveDirectory(f.OriginalPath)).ToList();
-                var added = _session.Add(eligible, _settings.BatchWindowSeconds, _settings.GroupLivePhotos, out bool mutated);
+                var added = _session.Add(
+                    eligible,
+                    _settings.BatchWindowSeconds,
+                    _settings.GroupLivePhotos,
+                    out bool mutated,
+                    out var mutatedExisting);
                 if (mutated)
                 {
                     foreach (var entry in eligible)
@@ -991,11 +996,15 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                         if (photo.Item.IsLivePhoto && !string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath))
                             _hiddenRecycleItems.Remove(photo.Item.LivePhotoVideoPath);
                     }
-                    if (added.Count > 0 &&
-                        _session.ActiveFilter != ShelfFileCategory.All &&
-                        !added.Any(p => p.Item.Category == _session.ActiveFilter))
+                    if (_session.ActiveFilter != ShelfFileCategory.All)
                     {
-                        _session.SetFilter(ShelfFileCategory.All);
+                        bool matchesActiveFilter = added.Count > 0
+                            ? added.Any(p => p.Item.Category == _session.ActiveFilter)
+                            : mutatedExisting.Count > 0
+                                ? mutatedExisting.Any(p => p.Item.Category == _session.ActiveFilter)
+                                : eligible.Any(e => AppConstants.GetFileCategory(Path.GetExtension(e.OriginalPath)) == _session.ActiveFilter);
+                        if (!matchesActiveFilter)
+                            _session.SetFilter(ShelfFileCategory.All);
                     }
                     PersistSessionSnapshot();
                     Refresh();
@@ -1265,6 +1274,7 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         }
         var token = _lifetime.Token;
         var removed = new List<PhotoViewModel>();
+        var promotedCompanions = new List<PhotoViewModel>();
         int recycledCount = 0;
         int alreadyGoneCount = 0;
         bool partialFailure = false;
@@ -1309,6 +1319,17 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             }
             else if (stillOk && !companionOk)
             {
+                if (photo.Item.IsLivePhoto &&
+                    !string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath) &&
+                    File.Exists(photo.Item.LivePhotoVideoPath))
+                {
+                    var promoted = _session.PromoteSurvivingLivePhotoCompanion(photo);
+                    if (promoted != null)
+                    {
+                        _hiddenRecycleItems.Remove(promoted.Item.OriginalPath);
+                        promotedCompanions.Add(promoted);
+                    }
+                }
                 removed.Add(photo);
                 if (anyRecycled) recycledCount++;
                 partialFailure = true;
@@ -1328,6 +1349,14 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
         }
         _session.Remove(removed);
         PersistSessionSnapshot();
+        if (promotedCompanions.Count > 0)
+        {
+            RunBackground(async ct =>
+            {
+                foreach (var mov in promotedCompanions)
+                    await _jobs.Writer.WriteAsync(mov, ct);
+            });
+        }
         string message;
         if (!partialFailure && removed.Count == photos.Length && alreadyGoneCount == 0)
             message = UiStrings.T("已移入 Windows 回收站", "Moved to Windows Recycle Bin");
@@ -1401,6 +1430,11 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
             if (await _fileSafetyService.RunAutoRecycleSweepAsync(items, settings, sweep.Token) > 0)
             {
                 var missingVisible = visibleSnapshot.Where(p => !p.Item.IsPinned && !File.Exists(p.Item.OriginalPath)).ToArray();
+                var survivingCompanions = missingVisible
+                    .Where(p => p.Item.IsLivePhoto
+                        && !string.IsNullOrWhiteSpace(p.Item.LivePhotoVideoPath)
+                        && File.Exists(p.Item.LivePhotoVideoPath))
+                    .ToArray();
                 var detachedCompanions = visibleSnapshot
                     .Where(p => !p.Item.IsPinned
                         && p.Item.IsLivePhoto
@@ -1409,9 +1443,25 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                         && !File.Exists(p.Item.LivePhotoVideoPath))
                     .ToArray();
                 var missingHidden = hiddenSnapshot.Where(i => !i.IsPinned && !File.Exists(i.OriginalPath)).ToArray();
+                var promotedCompanions = new List<PhotoViewModel>();
                 await _dispatcher.InvokeAsync(() =>
                 {
                     if (sweep.IsCancellationRequested) return;
+                    foreach (var photo in survivingCompanions)
+                    {
+                        if (_session.Contains(photo)
+                            && photo.Item.IsLivePhoto
+                            && !string.IsNullOrWhiteSpace(photo.Item.LivePhotoVideoPath)
+                            && File.Exists(photo.Item.LivePhotoVideoPath))
+                        {
+                            var promoted = _session.PromoteSurvivingLivePhotoCompanion(photo);
+                            if (promoted != null)
+                            {
+                                _hiddenRecycleItems.Remove(promoted.Item.OriginalPath);
+                                promotedCompanions.Add(promoted);
+                            }
+                        }
+                    }
                     _session.Remove(missingVisible);
                     foreach (var photo in detachedCompanions)
                     {
@@ -1424,6 +1474,14 @@ public sealed class ShelfShellCoordinator : IShelfShellCoordinator
                     PersistSessionSnapshot();
                     Refresh();
                 }, DispatcherPriority.Background, token);
+                if (promotedCompanions.Count > 0)
+                {
+                    RunBackground(async ct =>
+                    {
+                        foreach (var mov in promotedCompanions)
+                            await _jobs.Writer.WriteAsync(mov, ct);
+                    });
+                }
             }
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
