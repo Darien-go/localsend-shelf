@@ -48,8 +48,9 @@
 - **纯本地离线运行**：**零联网请求、零遥测、不上传任何文件**，全部探测、解码与转换均在本机完成。
 - **不打扰桌面**：纯托盘常驻不占任务栏，绝无屏幕边缘误触；新文件到达静默滑出，全屏应用自动免打扰。
 - **开箱自动探测**：支持普通版、便携版与 Microsoft Store 版 LocalSend，自动跟随迁至非 C 盘的系统下载目录。
-- **苹果 HEIC 秒兼容**：单次解码快速复制到剪贴板，按住拖出标准 sRGB JPG，不带哈希乱码尾缀。
-- **视频 / PDF 通用直拖**：除静态图外，自动为 `.mp4` / `.mov` / `.pdf` / 文档生成系统预览或图标卡片，一键复制或整批拖出。
+- **苹果 HEIC 秒兼容 & 实况图折叠**：单次解码快速复制到剪贴板，按住拖出标准 sRGB JPG（无哈希乱码尾缀）；iPhone Live Photo（同名前缀 `.HEIC`/`.JPG` + 短 `.MOV`）自动折叠为一张 `LIVE` 卡片，右键可复制/播放伴生视频或随时展开。
+- **视频 / PDF 通用直拖与轻量元数据**：除静态图外，自动为 `.mp4` / `.mov` / `.pdf` / 文档生成系统预览、视频时长与 PDF 页数角标，混杂类型时按需展开顶部筛选胶囊，一键复制或按类型整批拖出。
+- **零延迟原生预览**：单击卡片保持 0 毫秒立即复制；点击视频居中 ▶ 按钮、悬停预览图标或右键即可后台异步唤起系统默认应用预览（严格白名单与本地盘符守卫，拦截可执行/脚本/宏文件）。
 - **中英双语界面**：默认跟随 Windows 系统语言，也可在设置里随时切换简体中文与 English。
 - **原文件安全底线**：默认只读，移出面板仅隐藏显示；手动或可选定时清理均走 Windows 系统回收站且自动跳过已钉住条目。
 
@@ -73,12 +74,12 @@
 | 版本 | 体积 | 适用人群 | 说明 |
 | :--- | :---: | :--- | :--- |
 | **离线免环境便携版**（推荐）<br/>`LocalSendShelf-v*-win-x64-portable.zip` | ~67 MB | **绝大多数 Windows 11 用户（含 ARM64 转译）** | 自包含 `.NET 10` 运行时，解压双击即用 |
-| **超轻量单文件版**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.72 MB | 已装 x64 `.NET 10 Desktop Runtime` 的开发者 | 复用系统运行时，仅单个 `LocalSendShelf.exe` |
+| **超轻量单文件版**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.74 MB | 已装 x64 `.NET 10 Desktop Runtime` 的开发者 | 复用系统运行时，仅单个 `LocalSendShelf.exe` |
 
 下载后可使用 Windows 原生 PowerShell 一行核对 SHA-256（与同版本 `SHA256SUMS.txt` 比对）：
 
 ```powershell
-Get-FileHash .\LocalSendShelf-v1.0.0-win-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\LocalSendShelf-v1.1.0-win-x64-portable.zip -Algorithm SHA256
 ```
 
 ### 懒人捷径：复制提示词让 AI 助手帮你安全装好
@@ -143,7 +144,7 @@ dotnet build LocalSendShelf.sln -c Release
 dotnet test LocalSendShelf.sln -c Release --no-build
 
 # 一键打包轻量版 + 便携版 ZIP 与无 BOM SHA256SUMS.txt
-.\scripts\publish-portable.ps1 -Version 1.0.0 -All
+.\scripts\publish-portable.ps1 -Version 1.1.0 -All
 ```
 
 ---
@@ -152,6 +153,7 @@ dotnet test LocalSendShelf.sln -c Release --no-build
 
 - [架构与设计说明 (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)
 - [AI 一键代装提示词 (`docs/AI-INSTALL-PROMPTS.md`)](docs/AI-INSTALL-PROMPTS.md)
+- [v1.1.0 发布说明 (`docs/RELEASE-NOTES-v1.1.0.md`)](docs/RELEASE-NOTES-v1.1.0.md)
 - [v1.0.0 发布说明 (`docs/RELEASE-NOTES-v1.0.0.md`)](docs/RELEASE-NOTES-v1.0.0.md)
 - [第三方开源许可 (`THIRD-PARTY-NOTICES.md`)](THIRD-PARTY-NOTICES.md)
 

@@ -1,6 +1,6 @@
 # LocalSend Shelf 架构与设计说明
 
-本文档面向开源社区读者与贡献者，说明 **LocalSend Shelf `v1.0.0`** 的模块分层、核心技术路径与本地构建方式。
+本文档面向开源社区读者与贡献者，说明 **LocalSend Shelf `v1.1.0`** 的模块分层、核心技术路径与本地构建方式。
 
 ---
 
@@ -33,12 +33,12 @@ LocalSendShelf.App   (入口、单实例控制与依赖组装)
 | :--- | :--- | :--- |
 | **`LocalSendShelf.Core`** | 领域模型、抽象契约、配置结构、应用常量与中英双语资源 | `ShelfModels.cs`、`IImagePipelineService.cs`、`ISystemServices.cs`、`IShelfShellCoordinator.cs`、`AppConstants.cs`、`UiStrings.cs` |
 | **`LocalSendShelf.Image`** | 图像与 HEIC 解码、EXIF 方向归正、Display P3 → sRGB 色彩转换、干净文件名 JPEG 导出与磁盘缓存复用 | `ImagePipelineService.cs`、`WicImageCodec.cs`、`HeicFallbackDecoder.cs`、`JpegMetadataCodec.cs`、`CacheFiles.cs`、`SharedRequest.cs` |
-| **`LocalSendShelf.System`** | Windows 11 系统集成：LocalSend 目录自动探测、文件监听与落盘防抖、托盘图标与菜单、混合 DPI 定位、剪贴板、拖拽、Shell 缩略图与回收站安全服务 | `LocalSendDiscoveryService.cs`、`FileWatcherService.cs`、`WindowIntegrationService.cs`、`TrayService.cs`、`ClipboardService.cs`、`DragDropService.cs`、`FileSafetyService.cs`、`JsonSettingsStore.cs` |
+| **`LocalSendShelf.System`** | Windows 11 系统集成：LocalSend 目录自动探测、文件监听与落盘防抖、托盘图标与菜单、混合 DPI 定位、剪贴板、拖拽、Shell 缩略图、轻量视频/PDF 元数据探测与回收站安全服务 | `LocalSendDiscoveryService.cs`、`FileWatcherService.cs`、`WindowIntegrationService.cs`、`TrayService.cs`、`ClipboardService.cs`、`DragDropService.cs`、`FileSafetyService.cs`、`MediaMetadataProbe.cs`、`JsonSettingsStore.cs` |
 | **`LocalSendShelf.UI`** | WPF 深色 Fluent 浮出面板、卡片列表与批量多选拖拽、设置窗体、会话队列状态机与 Shell 调度协调 | `ShelfWindow.xaml/.cs`、`SettingsWindow.xaml/.cs`、`ShelfSession.cs`、`ShelfShellCoordinator.cs`、`WindowTheme.cs`、`Fluent.xaml` |
 | **`LocalSendShelf.App`** | 应用生命周期入口、单实例互斥锁、全局服务装配与清单配置 | `App.xaml/.cs`、`app.manifest` |
 | **`LocalSendShelf.Core.Tests`** | 核心模型、常量与契约行为单元测试 | `CoreContractTests.cs` |
 | **`LocalSendShelf.Image.Tests`** | WIC / HEIC 兜底解码、缩略图、方向与色彩管线测试 | `ImagePipelineServiceTests.cs` |
-| **`LocalSendShelf.System.Tests`** | 文件监听、设置持久化、双语服务、Windows 集成与回收站安全熔断测试 | `FileSafetyTests.cs`、`FileWatcherTests.cs`、`SettingsTests.cs`、`WindowsIntegrationTests.cs`、`BilingualServiceTests.cs` |
+| **`LocalSendShelf.System.Tests`** | 文件监听、设置持久化、双语服务、媒体元数据与安全打开、Windows 集成与回收站安全熔断测试 | `FileSafetyTests.cs`、`FileWatcherTests.cs`、`MediaMetadataAndOpenTests.cs`、`SettingsTests.cs`、`WindowsIntegrationTests.cs`、`BilingualServiceTests.cs` |
 | **`LocalSendShelf.UI.Tests`** | 面板会话状态机、钉住/隐藏/批量交互与协调器逻辑测试 | `ShelfSessionTests.cs`、`ShelfShellCoordinatorTests.cs` |
 
 ---
@@ -66,10 +66,11 @@ LocalSendShelf.App   (入口、单实例控制与依赖组装)
   - 支持苹果 `grid` 瓦片通过 `iref/dimg` 继承主图色彩配置，并结合 7 字节 `nclx` 校验区分 SDR 与色域，将 Display P3 正确转换为标准 sRGB；
   - 统一处理 EXIF 方向旋转（竖拍自动摆正），导出兼容 JPG 时使用独立子目录保留干净的原始文件名（不拼接哈希尾缀），并通过 `SharedRequest` 避免并发重复解码。
 
-### 3.4 视频、PDF 与通用非图文件零重型依赖直拖
+### 3.4 视频、PDF、Live Photo 折叠与零重型依赖直拖
 
-- 针对 `.mp4` / `.mov` / `.pdf` 及各类办公文档、压缩包，`FileSafetyService` 直接调用 Windows Shell COM 接口 `IShellItemImageFactory` 提取系统原生缩略图或高清文件类型图标，无需打包 FFmpeg、PDFium 等重型第三方原生库。
-- 通过 `DragDropService` 与 `ClipboardService` 复用标准 `CF_HDROP` 数据对象，让照片、视频与文档在同一面板中支持单击复制或整批原生直拖到聊天软件、浏览器和办公应用。
+- 针对 `.mp4` / `.mov` / `.pdf` 及各类办公文档、压缩包，`FileSafetyService` 直接调用 Windows Shell COM 接口 `IShellItemImageFactory` 提取系统原生缩略图或高清文件类型图标，`MediaMetadataProbe` 复用 `IShellItem2`（附流式 ISO BMFF `mvhd` 兜底）与有界 PDF 页数解析提供时长和页数角标，全程零 FFmpeg / PDFium 原生依赖。
+- 面向 iPhone Live Photo，`ShelfSession` 支持同目录同前缀 `.HEIC`/`.JPG` 与短 `.MOV`（≤ 30 MB、15 秒内）双向自动折叠为 `LIVE` 卡片，支持按需筛选胶囊、右键复制/播放伴生视频、持久化拆分与联动安全回收。
+- 通过 `DragDropService` 与 `ClipboardService` 复用标准 `CF_HDROP` 数据对象实现零拷贝整批直拖；默认应用预览采用**本地固定盘符 + 父目录符号链接检查 + 安全媒体/无宏文档白名单**并在后台线程异步拉起，彻底隔离可执行与脚本文件。
 
 ### 3.5 原文件只读底线与回收站 `NukeOnDelete` 安全熔断
 
@@ -96,7 +97,7 @@ dotnet build LocalSendShelf.sln -c Release
 dotnet test LocalSendShelf.sln -c Release --no-build
 
 # 3. 打包发布轻量版 + 便携版 ZIP 及无 BOM SHA256SUMS.txt（输出至 publish/ 目录）
-.\scripts\publish-portable.ps1 -Version 1.0.0 -All
+.\scripts\publish-portable.ps1 -Version 1.1.0 -All
 ```
 
 ### 运行期本地数据目录

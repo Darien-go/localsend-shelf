@@ -48,8 +48,9 @@
 - **100% offline & local-only**: **Zero network requests, zero telemetry, zero uploads** — discovery, decoding, conversion, and caching all stay strictly on your PC.
 - **Focus-safe & calm**: Lives in the system tray (never the taskbar), zero accidental screen-edge triggers, and automatically suppresses popups during fullscreen apps or presentations.
 - **Zero-config discovery**: Automatically detects standard, portable, and Microsoft Store (MSIX) LocalSend installations — including redirected Windows Downloads folders on non-`C:` drives.
-- **Instant Apple HEIC compatibility**: Single-pass clipboard copy (`Ctrl+V`) and clean drag-out sRGB JPEG conversion (original filename preserved, no hash suffixes), even without paid Microsoft HEVC codecs.
-- **Photos, videos & any file**: Generates crisp Windows Shell thumbnails for videos/PDFs and clean icon cards for documents/archives so every transfer can be copied or dragged out directly.
+- **Instant Apple HEIC & Live Photo folding**: Single-pass clipboard copy (`Ctrl+V`) and clean drag-out sRGB JPEG conversion (original filename preserved, no hash suffixes); paired iPhone Live Photos (`.HEIC`/`.JPG` + short `.MOV`) fold into one `LIVE` card with right-click video copy/play/split.
+- **Videos, PDFs, metadata & smart filter**: Generates Windows Shell thumbnails, video duration & PDF page badges with zero heavy engines; on-demand category filter pills (`All / Photos / Videos / Docs`) appear automatically when mixed file types arrive.
+- **Zero-delay native preview**: Single-click copy remains instant (0 ms delay); open files in their Windows default app via the video ▶ overlay, hover preview icon, or context menu — protected by a strict local-drive media/document allowlist.
 - **Bilingual UI (English / 简体中文)**: Automatically follows your Windows display language, or switch anytime in Settings.
 - **Safety-first file handling**: Original files are never modified by default. Dismissing a card hides it from the shelf only; manual or optional scheduled cleanup strictly uses the Windows Recycle Bin with per-volume safety checks and pinned-item protection.
 
@@ -71,12 +72,12 @@ Two portable Windows 11 (x64) archives are published on [**GitHub Releases (Late
 | Package | Size | Best for | Notes |
 | :--- | :---: | :--- | :--- |
 | **Portable (Recommended)**<br/>`LocalSendShelf-v*-win-x64-portable.zip` | ~67 MB | **Most Windows 11 users (including ARM64 via Prism)** | Bundles `.NET 10` runtime — unzip and run |
-| **Lightweight Single-File**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.72 MB | Developers with x64 `.NET 10 Desktop Runtime` installed | Uses system runtime — single `LocalSendShelf.exe` |
+| **Lightweight Single-File**<br/>`LocalSendShelf-v*-win-x64-lightweight.zip` | ~0.74 MB | Developers with x64 `.NET 10 Desktop Runtime` installed | Uses system runtime — single `LocalSendShelf.exe` |
 
 Verify the download checksum in Windows PowerShell against `SHA256SUMS.txt`:
 
 ```powershell
-Get-FileHash .\LocalSendShelf-v1.0.0-win-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\LocalSendShelf-v1.1.0-win-x64-portable.zip -Algorithm SHA256
 ```
 
 <details>
@@ -111,7 +112,7 @@ dotnet build LocalSendShelf.sln -c Release
 dotnet test LocalSendShelf.sln -c Release --no-build
 
 # Package both lightweight & portable ZIPs + clean no-BOM SHA256SUMS.txt
-.\scripts\publish-portable.ps1 -Version 1.0.0 -All
+.\scripts\publish-portable.ps1 -Version 1.1.0 -All
 ```
 
 ---
@@ -120,6 +121,7 @@ dotnet test LocalSendShelf.sln -c Release --no-build
 
 - [Architecture & Design (`docs/ARCHITECTURE.md`, Chinese)](docs/ARCHITECTURE.md)
 - [AI Agent Install Prompts (`docs/AI-INSTALL-PROMPTS.md`, Chinese)](docs/AI-INSTALL-PROMPTS.md)
+- [v1.1.0 Release Notes (`docs/RELEASE-NOTES-v1.1.0.md`)](docs/RELEASE-NOTES-v1.1.0.md)
 - [v1.0.0 Release Notes (`docs/RELEASE-NOTES-v1.0.0.md`)](docs/RELEASE-NOTES-v1.0.0.md)
 - [Third-Party Notices (`THIRD-PARTY-NOTICES.md`)](THIRD-PARTY-NOTICES.md)
 
